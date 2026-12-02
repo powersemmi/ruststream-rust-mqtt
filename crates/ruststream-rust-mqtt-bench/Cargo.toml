@@ -25,7 +25,7 @@ testing = ["ruststream-rust-mqtt/testing"]
 [dev-dependencies]
 ruststream-rust-mqtt = { workspace = true, features = ["compio"] }
 # The code-cost benchmarks: callgrind and DHAT through gungraun, at the release the sibling pins.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 # What a service needs of the core: the handler macro, the codec the runtime decodes with and the
 # compio runner.
 ruststream = { workspace = true, features = ["macros", "json", "compio"] }
