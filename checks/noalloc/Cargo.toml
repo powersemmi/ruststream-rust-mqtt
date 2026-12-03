@@ -27,8 +27,8 @@ embassy = ["ruststream/embassy", "dep:embassy-net", "dep:embassy-time"]
 testing = ["ruststream/testing", "dep:assert_no_alloc"]
 
 [dependencies]
-ruststream = { version = ">=0.8.0-rc.1, <0.9.0", default-features = false }
-ruststream-core = { version = ">=0.8.0-rc.1, <0.9.0", default-features = false }
+ruststream = { version = ">=0.8.0-rc.2, <0.9.0", default-features = false }
+ruststream-core = { version = ">=0.8.0-rc.2, <0.9.0", default-features = false }
 zzq-proto = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"
 embassy-sync = "0.8"
@@ -41,8 +41,8 @@ embassy-time = { version = "0.5.1", optional = true }
 assert_no_alloc = { version = "1.1.2", optional = true }
 
 [dev-dependencies]
-ruststream = { version = ">=0.8.0-rc.1, <0.9.0", default-features = false, features = ["testing", "macros", "embassy"] }
-ruststream-conformance = { version = ">=0.8.0-rc.1, <0.9.0", default-features = false }
+ruststream = { version = ">=0.8.0-rc.2, <0.9.0", default-features = false, features = ["testing", "macros", "embassy"] }
+ruststream-conformance = { version = ">=0.8.0-rc.2, <0.9.0", default-features = false }
 static_cell = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util"] }
 # The live suites run the runner on tokio, over a TCP stream the adapter lends embedded-io.
