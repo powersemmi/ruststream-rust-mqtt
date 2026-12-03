@@ -24,8 +24,7 @@ use core::future::{Future, ready};
 use assert_no_alloc::permit_alloc;
 use embassy_sync::blocking_mutex::Mutex;
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
-use ruststream::{Headers, OutgoingMessage, RawMessage};
-use ruststream_core::__alloc::bytes::Bytes;
+use ruststream::{Bytes, Headers, OutgoingMessage, RawMessage};
 use zzq_proto::fixed_header;
 
 use crate::fixed::broker::{ConnectedMqttBroker, MqttBroker};

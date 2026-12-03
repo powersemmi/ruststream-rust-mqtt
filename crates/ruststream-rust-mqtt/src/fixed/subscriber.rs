@@ -7,8 +7,7 @@ use core::task::{Context, Poll};
 
 use futures_core::Stream;
 use heapless::Vec as FixedVec;
-use ruststream::{BatchSlot, BatchStream, BatchSubscriber, ReadyHint, Subscriber};
-use ruststream_core::BatchVec;
+use ruststream::{BatchSlot, BatchStream, BatchSubscriber, BatchVec, ReadyHint, Subscriber};
 
 use crate::fixed::error::MqttError;
 use crate::fixed::message::MqttMessage;
