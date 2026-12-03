@@ -1,12 +1,14 @@
 // The harness macros generate the group module, its items and the paths between them, and a
 // benchmark function takes its setup value by value because the harness owns the drop; the
 // crate's lints are written for the library surface, not for generated benchmark scaffolding.
+// The generated measured section holds the harness's perf lock until it ends, on purpose.
 #![allow(
     missing_docs,
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
     clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening,
     // The app runs on the one core of the measured run, the thread that drives it.
     clippy::future_not_send
 )]
