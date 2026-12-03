@@ -151,7 +151,7 @@ async fn headers_go_through_the_server() {
     tokio::time::timeout(
         WAIT,
         publisher.publish(
-            OutgoingMessage::new(topic, b"{}").with_headers(headers),
+            OutgoingMessage::new(topic, b"{}").with_headers(&headers),
             None,
         ),
     )

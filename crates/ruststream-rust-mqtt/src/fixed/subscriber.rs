@@ -8,6 +8,7 @@ use core::task::{Context, Poll};
 use futures_core::Stream;
 use heapless::Vec as FixedVec;
 use ruststream::{BatchSlot, BatchStream, BatchSubscriber, ReadyHint, Subscriber};
+use ruststream_core::BatchVec;
 
 use crate::fixed::error::MqttError;
 use crate::fixed::message::MqttMessage;
@@ -161,8 +162,9 @@ impl<Message, const MESSAGES: usize> BatchSlot for MqttBatch<Message, MESSAGES> 
         Self(FixedVec::new())
     }
 
-    fn drain(&mut self) -> impl Iterator<Item = Message> + '_ {
-        self.0.drain(..)
+    // The messages lie inline, so each moves into the runtime's buffer once.
+    fn hand_over(&mut self, taken: &mut BatchVec<Message>) {
+        taken.extend(self.0.drain(..));
     }
 }
 

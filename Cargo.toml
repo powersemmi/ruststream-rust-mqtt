@@ -39,6 +39,11 @@ missing_docs = "deny"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
 
+[workspace.lints.cargo]
+# The device variant's protocol crate is used only in the build without `alloc`, and the lint
+# judges one build: in the heap variant it reports the dependency as unused.
+unused_dependencies = "allow"
+
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
