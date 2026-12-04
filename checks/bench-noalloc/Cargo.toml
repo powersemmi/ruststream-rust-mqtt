@@ -14,7 +14,6 @@ license = "Apache-2.0"
 repository = "https://github.com/powersemmi/ruststream-rust-mqtt"
 description = "The code-cost benchmarks of the device variant of ruststream-rust-mqtt. Never published."
 publish = false
-build = "../../crates/ruststream-rust-mqtt/build.rs"
 autotests = false
 autobenches = false
 
@@ -28,8 +27,7 @@ default = ["embassy"]
 embassy = ["ruststream/embassy", "dep:embassy-net", "dep:embassy-time"]
 
 [dependencies]
-ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false, features = ["macros", "embassy"] }
-ruststream-core = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
+ruststream = { version = ">=0.8.0-rc.4, <0.9.0", default-features = false, features = ["macros", "embassy"] }
 zzq-proto = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"
 embassy-sync = "0.8"
@@ -52,7 +50,7 @@ embassy-executor = { version = "0.10", features = ["platform-std", "executor-thr
 rumqttc = { version = "0.25", default-features = false }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "compio", "testing"))', 'cfg(ruststream_alloc)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "compio", "testing"))'] }
 
 [profile.release]
 lto = "fat"

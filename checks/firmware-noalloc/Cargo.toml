@@ -16,7 +16,7 @@ publish = false
 # The device variant: no `alloc` feature, so the broker keeps its buffers in the `static` the board
 # declares.
 ruststream-rust-mqtt = { path = "../../crates/ruststream-rust-mqtt", features = ["embassy"] }
-ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false, features = ["embassy", "macros"] }
+ruststream = { version = ">=0.8.0-rc.4, <0.9.0", default-features = false, features = ["embassy", "macros"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-time = "0.5.1"
 embassy-time-driver = "0.2.2"

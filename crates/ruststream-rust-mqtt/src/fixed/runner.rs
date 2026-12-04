@@ -14,7 +14,8 @@ use core::time::Duration;
 use embassy_futures::select::{Either3, select3};
 use embedded_io_async::{Read, Write};
 use heapless::{Deque, Vec as FixedVec};
-use ruststream_core::diag::warn;
+use ruststream::diagnostics::warn;
+use ruststream::{HEADER_BYTES, HEADER_ENTRIES};
 use zzq_proto::packet::decode_body;
 use zzq_proto::property::{MAXIMUM_PACKET_SIZE, RECEIVE_MAXIMUM, SERVER_KEEP_ALIVE};
 use zzq_proto::{Packet, PacketType, Version, fixed_header};
@@ -647,8 +648,8 @@ async fn deliver<
             warn!(
                 target: "ruststream::rust_mqtt",
                 topic = %buffer.topic(),
-                entries = ruststream_core::HEADER_ENTRIES,
-                bytes = ruststream_core::HEADER_BYTES,
+                entries = HEADER_ENTRIES,
+                bytes = HEADER_BYTES,
                 "an MQTT delivery carries more properties than the fixed headers of a message hold; it is acknowledged and dropped"
             );
             drop(buffer);

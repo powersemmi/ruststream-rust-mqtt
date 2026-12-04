@@ -17,7 +17,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use rust_mqtt::types::PacketIdentifier;
 use ruststream::HeaderMap;
-use ruststream_core::IfSend;
+use ruststream::runtime::IfSend;
 
 use crate::heap::config::MqttConfig;
 use crate::heap::error::MqttError;

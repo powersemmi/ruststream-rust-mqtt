@@ -3,8 +3,8 @@
 //! live stand.
 
 use ruststream::PublishPolicy;
-use ruststream_conformance::harness;
-use ruststream_conformance::lifecycle::Unsent;
+use ruststream::conformance::harness;
+use ruststream::conformance::lifecycle::Unsent;
 use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttPublish, MqttPublisher, MqttState, MqttTopic,
 };
