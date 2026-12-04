@@ -1,7 +1,7 @@
 //! The error of the device variant.
 
 use ruststream::AckError;
-use ruststream_core::Cause;
+use ruststream::Cause;
 
 /// An error of the MQTT broker.
 ///

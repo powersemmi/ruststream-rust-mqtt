@@ -1,7 +1,7 @@
 //! The packets of the device variant, encoded into the broker's send buffers and read out of its
 //! receive buffers through the `zzq-proto` codec, which copies nothing and allocates nothing.
 
-use ruststream::Headers;
+use ruststream::{HEADER_ENTRIES, Headers};
 use zzq_proto::encode::{self, AckFields, ConnectFields, Sink, SliceSink};
 use zzq_proto::packet::decode_body;
 use zzq_proto::property::{
@@ -18,7 +18,7 @@ use crate::topic::is_mqtt_text;
 
 /// The most properties a PUBLISH of this crate carries: one per header, the payload format
 /// indicator, and room for the headers that have a property of their own.
-const PUBLISH_PROPERTIES: usize = ruststream_core::HEADER_ENTRIES + 1;
+const PUBLISH_PROPERTIES: usize = HEADER_ENTRIES + 1;
 
 const fn wire_qos(qos: Qos) -> QoS {
     match qos {

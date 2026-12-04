@@ -15,7 +15,6 @@ authors = ["RustStream contributors"]
 ruststream-rust-mqtt = { path = "crates/ruststream-rust-mqtt" }
 # The core line this crate tracks, from its first pre-release on, as the 0.7 wave pinned it.
 ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
-ruststream-core = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
 
 rust-mqtt = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"

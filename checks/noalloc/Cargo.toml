@@ -14,7 +14,6 @@ license = "Apache-2.0"
 repository = "https://github.com/powersemmi/ruststream-rust-mqtt"
 description = "The device variant of ruststream-rust-mqtt, built without `alloc` from the crate's own sources so its tests and doc examples run."
 publish = false
-build = "../../crates/ruststream-rust-mqtt/build.rs"
 autotests = false
 
 [lib]
@@ -28,7 +27,6 @@ testing = ["ruststream/testing", "dep:assert_no_alloc"]
 
 [dependencies]
 ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
-ruststream-core = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
 zzq-proto = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"
 embassy-sync = "0.8"
@@ -41,8 +39,7 @@ embassy-time = { version = "0.5.1", optional = true }
 assert_no_alloc = { version = "1.1.2", optional = true }
 
 [dev-dependencies]
-ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false, features = ["testing", "macros", "embassy"] }
-ruststream-conformance = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false }
+ruststream = { version = ">=0.8.0-rc.3, <0.9.0", default-features = false, features = ["testing", "macros", "embassy", "conformance"] }
 static_cell = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util"] }
 # The live suites run the runner on tokio, over a TCP stream the adapter lends embedded-io.
@@ -55,7 +52,7 @@ embassy-executor = { version = "0.10", features = ["platform-std", "executor-thr
 
 # The sources are the crate's, and name features this build never has.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "compio"))', 'cfg(ruststream_alloc)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "compio"))'] }
 
 [[test]]
 name = "suite"

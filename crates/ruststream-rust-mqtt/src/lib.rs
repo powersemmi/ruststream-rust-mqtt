@@ -117,11 +117,13 @@ extern crate alloc;
 
 // The framework holds one variant per build: a device build whose framework turned `alloc` on
 // through another crate needs this crate's heap variant too.
-#[cfg(all(ruststream_alloc, not(feature = "alloc")))]
-compile_error!(
-    "the framework is the heap variant in this build (a feature such as `json` turned `alloc` on): \
-     enable the `alloc` feature of ruststream-rust-mqtt as well"
-);
+#[cfg(not(feature = "alloc"))]
+ruststream::if_heap_variant! {
+    compile_error!(
+        "the framework is the heap variant in this build (a feature such as `json` turned `alloc` on): \
+         enable the `alloc` feature of ruststream-rust-mqtt as well"
+    );
+}
 
 #[cfg(feature = "embassy")]
 mod embassy;
