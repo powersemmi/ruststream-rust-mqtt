@@ -6,7 +6,7 @@
 //! subscriptions with their queues, and the channels between the handles and the runner. Nothing
 //! is allocated, at startup or per message.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use core::fmt;
 use core::task::{Context, Poll};
 
@@ -596,10 +596,10 @@ pub(crate) type Subscribed = (u32, Result<(), MqttError>);
 
 /// The state of one broker, shared by its handles and its runner.
 pub(crate) struct Link<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> {
-    phase: Mutex<Lock, Cell<Phase>>,
-    session: Mutex<Lock, Cell<u32>>,
+    phase: Mutex<Lock, Phase>,
+    session: Mutex<Lock, u32>,
     /// The largest packet the server takes, which a publish is checked against.
-    server_maximum: Mutex<Lock, Cell<usize>>,
+    server_maximum: Mutex<Lock, usize>,
     /// Raised by `connect`; the runner waits on it between sessions.
     pub(crate) connect_requested: Signal<Lock, ()>,
     /// The runner's answer to a `connect`.
@@ -623,9 +623,9 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 {
     const fn new() -> Self {
         Self {
-            phase: Mutex::new(Cell::new(Phase::Idle)),
-            session: Mutex::new(Cell::new(0)),
-            server_maximum: Mutex::new(Cell::new(PACKET)),
+            phase: Mutex::new(Phase::Idle),
+            session: Mutex::new(0),
+            server_maximum: Mutex::new(PACKET),
             connect_requested: Signal::new(),
             connected: Signal::new(),
             closed: Signal::new(),
@@ -649,11 +649,11 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 
     pub(crate) fn phase(&self) -> Phase {
-        self.phase.lock(Cell::get)
+        self.phase.lock(|phase| *phase)
     }
 
     pub(crate) fn set_phase(&self, next: Phase) {
-        self.phase.lock(|phase| phase.set(next));
+        self.phase.lock(|phase| *phase = next);
     }
 
     /// The transport of the open session, or `None` while it is not open.
@@ -669,23 +669,23 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 
     pub(crate) fn session(&self) -> u32 {
-        self.session.lock(Cell::get)
+        self.session.lock(|session| *session)
     }
 
     /// Starts a session: its number tells its deliveries apart from an earlier one's, and the
     /// window opens with the server's receive maximum.
     pub(crate) fn begin_session(&self, mode: Mode, receive_maximum: usize, server_maximum: usize) {
         self.session
-            .lock(|session| session.set(session.get().wrapping_add(1)));
+            .lock(|session| *session = session.wrapping_add(1));
         self.server_maximum
-            .lock(|held| held.set(server_maximum.min(PACKET)));
+            .lock(|held| *held = server_maximum.min(PACKET));
         self.window
             .lock(|window| window.borrow_mut().reset(true, receive_maximum));
         self.set_phase(Phase::Open(mode));
     }
 
     pub(crate) fn server_maximum(&self) -> usize {
-        self.server_maximum.lock(Cell::get)
+        self.server_maximum.lock(|held| *held)
     }
 
     /// Waits for a packet identifier, or `None` once the session is over.

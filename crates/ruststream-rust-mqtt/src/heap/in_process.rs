@@ -19,7 +19,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use core::future::{Future, ready};
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -79,7 +79,7 @@ struct Server {
 pub(crate) struct Bus {
     server: Mutex<RawLock, RefCell<Server>>,
     coordinator: Mutex<RawLock, RefCell<Option<Coordinator>>>,
-    open: Mutex<RawLock, Cell<bool>>,
+    open: Mutex<RawLock, bool>,
 }
 
 impl Bus {
@@ -87,18 +87,18 @@ impl Bus {
         Self {
             server: Mutex::new(RefCell::new(Server::default())),
             coordinator: Mutex::new(RefCell::new(None)),
-            open: Mutex::new(Cell::new(true)),
+            open: Mutex::new(true),
         }
     }
 
     /// Whether the session is still open, which is what an acknowledgement needs.
     pub(crate) fn is_open(&self) -> bool {
-        self.open.lock(Cell::get)
+        self.open.lock(|open| *open)
     }
 
     /// Ends the session, as a DISCONNECT does: every subscription's stream ends.
     pub(crate) fn close(&self) {
-        self.open.lock(|open| open.set(false));
+        self.open.lock(|open| *open = false);
         let queues = self
             .server
             .lock(|server| server.borrow_mut().routes.drain_queues());
