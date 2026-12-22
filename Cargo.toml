@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ruststream-rust-mqtt", "crates/ruststream-rust-mqtt-bench"]
 
 [workspace.package]
-version = "0.8.0-rc.4"
+version = "0.8.0"
 edition = "2024"
 # The floor tracks the core line: ruststream 0.8 requires 1.95, so a lower one cannot resolve it.
 rust-version = "1.95"
@@ -13,8 +13,7 @@ authors = ["RustStream contributors"]
 
 [workspace.dependencies]
 ruststream-rust-mqtt = { path = "crates/ruststream-rust-mqtt" }
-# The core line this crate tracks, from its first pre-release on, as the 0.7 wave pinned it.
-ruststream = { version = ">=0.8.0-rc.4, <0.9.0", default-features = false }
+ruststream = { version = "0.8", default-features = false }
 
 rust-mqtt = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"
@@ -28,7 +27,7 @@ heapless = { version = "0.9", default-features = false }
 zzq-proto = { version = "0.6", default-features = false }
 futures-core = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false }
-compio = { version = "=0.20.0-beta.1", features = ["runtime", "net", "time", "io"] }
+compio = { version = "=0.20.0-beta.2", features = ["runtime", "net", "time", "io"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

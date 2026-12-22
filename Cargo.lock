@@ -48,6 +48,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -93,9 +99,9 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "compio"
-version = "0.20.0-beta.1"
+version = "0.20.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9b196ac667cdcf0939f3c64a2ce569e8ff09418f824bab01f82c661d5011b5"
+checksum = "4144c3dbaa6e8a0c631276437f3d6734770b5bca11e44adde9c08b2746fd4e92"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -108,9 +114,9 @@ dependencies = [
 
 [[package]]
 name = "compio-buf"
-version = "0.9.0-beta.1"
+version = "0.9.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3835bb995572c2f79ce1d2c7db5612c86ee859b7bf71c37ba06e61bdb9b8cab"
+checksum = "3b29552af7a7865d9a44f42ffd617ac5cb992296c47f8eb4754eee5d78d5d7f3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -118,9 +124,9 @@ dependencies = [
 
 [[package]]
 name = "compio-driver"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b41bdf20bfaef6a65dda38b71a30c563dc99239a9ea0baddf2c2713ad6bcc66"
+checksum = "c45f00eb8c9a810732ce85ff331d7bb52d8a2f3ebecd4ad65718d34f3d9a7498"
 dependencies = [
  "bitflags 2.13.2",
  "cfg_aliases",
@@ -147,9 +153,9 @@ dependencies = [
 
 [[package]]
 name = "compio-executor"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c079d8c9911a74d988b587f0a5cb12bb36ee2a048c985c26c49b49d5088ca5b9"
+checksum = "2a4df2f70d65c50292fa571b72d84e34ee9213ef1e3e2f7d94f8522068cc8fdc"
 dependencies = [
  "compio-log",
  "compio-send-wrapper",
@@ -160,10 +166,11 @@ dependencies = [
 
 [[package]]
 name = "compio-io"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7a6f46c99a40d572d622b2c055c074d86cc3a31b8b915aa308d5f0f694cd59"
+checksum = "7507396ce195583c81d269abd269f31eb06a58d0295d0e3199f8090021d019b2"
 dependencies = [
+ "bytemuck",
  "compio-buf",
  "futures-util",
  "libc",
@@ -185,9 +192,9 @@ dependencies = [
 
 [[package]]
 name = "compio-net"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d425d068f452a4880440e0e8e0bf905f8b275f49cee9e6b81bc1b8a1b8aac41e"
+checksum = "5834349aaab15347f6b5f75a3d7978e94329038b791d426039068edc489e1bd3"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -206,9 +213,9 @@ dependencies = [
 
 [[package]]
 name = "compio-runtime"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d16e42c7f860d210ca9d1ec5b67522ec04b8ce0b3e5c626b353af69cfc49f80"
+checksum = "d1b975b6735503ee623b22ec723921834ad08151f24adaf86ddd7e97decd4035"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -1242,9 +1249,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "667d597e1c4454f87b81f8fcfd0526e36f93b824dcf430da86ab7ee1ce9490a4"
+checksum = "bd8efdd89dd082d94f7086bdc656767fb8bc869d8d9c828230d50125d6f62e6d"
 dependencies = [
  "inventory",
  "ruststream-cli",
@@ -1261,9 +1268,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-cli"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22dde4172d827e6e5230735a8c108145404d9ddef45d764485a14238d97227e3"
+checksum = "02d447a5758e0b86ef35c16e906c2071acc5ee7344ff491ac172ae3cc07f60e8"
 dependencies = [
  "ruststream-runtime",
  "ruststream-runtime-compio",
@@ -1272,9 +1279,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-conformance"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a937df570b7e5c07ed361d30184e68e4f8b11e90d0d7531f82c1a4ae3cd7a61d"
+checksum = "99eb0a3c065fe63e8f6faad0215b338519294c39d0537ea0374d2914db941652"
 dependencies = [
  "bytes",
  "futures",
@@ -1287,9 +1294,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-core"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55fe5919e0b138daba36c6308df5d09f19a49bcc91b09307c3d5635b3829b049"
+checksum = "e0364d396f624332a71dcf51f8ddb14dc47eb68dd0982c41f011e16a0fc36337"
 dependencies = [
  "bytes",
  "bytes-utils",
@@ -1315,9 +1322,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-macros"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcccfed815a2b732487d6f4025c74b10e6994102da09da5174eca4ece64c369c"
+checksum = "399b7febcfe0d201f52bc725537d439dee29ef5e8b68891d58d541e85f03d876"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1326,12 +1333,12 @@ dependencies = [
 
 [[package]]
 name = "ruststream-memory"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87e2ab5c806a7888e59ad47054782c3bf58e6634b2cc42afee9620577e8bf505"
+checksum = "2ab0653c0eb653ddc70f3c01f53c5de026622e43687a2198b0a2f720b3dad6f1"
 dependencies = [
  "assert_no_alloc",
- "embassy-sync 0.8.0",
+ "embassy-sync 0.9.0",
  "futures-core",
  "heapless",
  "ruststream-core",
@@ -1342,9 +1349,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63ff9d7ba2756c9352770f53b506094093c1bf4121bcd0ed052bfa71df88c4dc"
+checksum = "abb4cf6f630f2a0d361c7b54524a91ae4f06c180116958209a9d498f5fea9eea"
 dependencies = [
  "assert_no_alloc",
  "dyn-utils",
@@ -1365,9 +1372,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-compio"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2b77b0aff39f87bd8f62f5a729514f3ba723cf0e4af733adc62e60e474f1b45"
+checksum = "61f7723ebee76cb2decb7ca3fe8dc41ace779290cd2b01cea6ca80fe179df090"
 dependencies = [
  "bytes",
  "compio",
@@ -1383,13 +1390,13 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-embassy"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c57c6811f827bf90b28b12700072b37fc460141eddd5265f2f6386adf281816"
+checksum = "ec991af864ac0ca4d3418516a6c11306cc0cde336d7dc339cfe24a649b2bc361"
 dependencies = [
  "assert_no_alloc",
  "embassy-futures",
- "embassy-sync 0.8.0",
+ "embassy-sync 0.9.0",
  "embassy-time",
  "futures",
  "futures-core",
@@ -1404,9 +1411,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-tokio"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afcb4891f153ad8855fe4107419a48e954fd6c0e7a3fd30348758068774a6d2a"
+checksum = "31af8fe38c916a0c97955ef096d4d837fca6050b12529a519e83137a7bf825a6"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -1422,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rust-mqtt"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 dependencies = [
  "assert_no_alloc",
  "compio",
@@ -1449,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rust-mqtt-bench"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 dependencies = [
  "compio",
  "critical-section",
@@ -1463,9 +1470,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-testing"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "982ed59a5ce28d31b9836055138b1703875758d71a8114951ee75a170c2edc7b"
+checksum = "da0bdc968ca3ffe4c6cfa5e6287cb818d7ad1f34a9d56eb79f8019b6d18966c8"
 dependencies = [
  "assert_no_alloc",
  "critical-section",

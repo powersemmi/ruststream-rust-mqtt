@@ -764,9 +764,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22a73d3b517e2cc513d3e38ababdbcbad24dd2065c398823678f9a3791820ee0"
+checksum = "bd8efdd89dd082d94f7086bdc656767fb8bc869d8d9c828230d50125d6f62e6d"
 dependencies = [
  "ruststream-core",
  "ruststream-macros",
@@ -778,9 +778,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-core"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c866520f3fcf4abb598694c777a51283c44cb6865733ef4dd267b94cf01c377"
+checksum = "e0364d396f624332a71dcf51f8ddb14dc47eb68dd0982c41f011e16a0fc36337"
 dependencies = [
  "bytes",
  "bytes-utils",
@@ -795,9 +795,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-macros"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e101f6c5c85a5a07b612c8457620a84cad0ff92b67755b34c3a58a175858fae"
+checksum = "399b7febcfe0d201f52bc725537d439dee29ef5e8b68891d58d541e85f03d876"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -806,11 +806,11 @@ dependencies = [
 
 [[package]]
 name = "ruststream-memory"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6c2551a710be0000350d325936c4ad3a069403f18caaf6a7737688f8e4529b2"
+checksum = "2ab0653c0eb653ddc70f3c01f53c5de026622e43687a2198b0a2f720b3dad6f1"
 dependencies = [
- "embassy-sync 0.8.0",
+ "embassy-sync 0.9.0",
  "futures-core",
  "heapless",
  "ruststream-core",
@@ -821,9 +821,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d161097315dc214d0f085972553e582fa96c2c6d848319d2100f7fe67bddf910"
+checksum = "abb4cf6f630f2a0d361c7b54524a91ae4f06c180116958209a9d498f5fea9eea"
 dependencies = [
  "assert_no_alloc",
  "dyn-utils",
@@ -841,13 +841,13 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-embassy"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c28b3f2a5d92551e8c8870bb34f6136734292a53727d97dc7ae558b5106c6df4"
+checksum = "ec991af864ac0ca4d3418516a6c11306cc0cde336d7dc339cfe24a649b2bc361"
 dependencies = [
  "assert_no_alloc",
  "embassy-futures",
- "embassy-sync 0.8.0",
+ "embassy-sync 0.9.0",
  "embassy-time",
  "futures",
  "futures-core",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rust-mqtt"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 dependencies = [
  "embassy-futures",
  "embassy-net",
@@ -899,9 +899,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-testing"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5855ad354edf6a7d31d50eb93667816d5ff6cfe38e24f9f083ecda37343e1da5"
+checksum = "da0bdc968ca3ffe4c6cfa5e6287cb818d7ad1f34a9d56eb79f8019b6d18966c8"
 dependencies = [
  "assert_no_alloc",
  "critical-section",
