@@ -44,6 +44,7 @@ async fn an_address_nothing_listens_on_is_refused_at_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // The refusal is read off `Publisher::publish`, the trait method itself.
 async fn after_a_shutdown_a_publish_is_refused_and_a_stream_ends() {
     let Some(url) = stand() else { return };
     let topic = topic("after-shutdown");
