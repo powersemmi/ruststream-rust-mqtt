@@ -143,6 +143,7 @@ pub(crate) async fn publisher_of(
 pub(crate) struct Frame(pub(crate) Vec<u8>);
 
 /// Publishes `payload` to `topic`.
+#[allow(deprecated)] // The live suites publish raw bytes through `Publisher::publish` itself.
 pub(crate) async fn publish(publisher: &MqttPublisher, topic: &str, payload: &[u8]) {
     timeout(
         WAIT,

@@ -130,6 +130,7 @@ async fn a_retained_message_waits_for_a_subscriber_that_comes_later() {
 /// User properties, the content type, the response topic and the correlation data go through
 /// the server as headers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // The publish under test is `Publisher::publish`, the trait method itself.
 async fn headers_go_through_the_server() {
     let Some(url) = stand() else { return };
     let topic = topic("headers");

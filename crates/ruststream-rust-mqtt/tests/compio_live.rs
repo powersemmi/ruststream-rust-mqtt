@@ -13,6 +13,7 @@ use ruststream_rust_mqtt::{MqttBroker, MqttConfig, MqttPublish, MqttTopic, Qos};
 use crate::support::{Frame, stand};
 
 #[test]
+#[allow(deprecated)] // The round trip is made through `Publisher::publish`, the trait method itself.
 fn a_publish_comes_back_through_a_subscription_on_compio() {
     let Some(url) = stand() else { return };
     let runtime = compio::runtime::Runtime::new().expect("a compio runtime starts");

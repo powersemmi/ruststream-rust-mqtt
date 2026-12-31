@@ -86,6 +86,8 @@ impl Subscriber for MqttSubscriber {
     type Message = MqttMessage;
     type Error = MqttError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<MqttMessage, MqttError>> + '_ {
         Deliveries { queue: &self.queue }
     }

@@ -13,7 +13,7 @@ authors = ["RustStream contributors"]
 
 [workspace.dependencies]
 ruststream-rust-mqtt = { path = "crates/ruststream-rust-mqtt" }
-ruststream = { version = "0.8", default-features = false }
+ruststream = { version = "0.8.2", default-features = false }
 
 rust-mqtt = { version = "0.6", default-features = false }
 embedded-io-async = "0.7"

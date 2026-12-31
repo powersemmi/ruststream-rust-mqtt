@@ -364,6 +364,7 @@ mod tests {
         policy.pair(connected).await.expect("the policy pairs")
     }
 
+    #[allow(deprecated)] // These tests publish through `Publisher::publish`, the trait method itself.
     async fn send(publisher: &MqttPublisher, topic: &str, payload: &'static [u8]) {
         publisher
             .message(&Frame(payload))
@@ -541,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // The refusal is read off `Publisher::publish`, the trait method itself.
     fn a_settlement_after_the_session_ended_is_refused() {
         embassy_futures::block_on(async {
             let connected = connected().await;
