@@ -337,15 +337,20 @@ mod tests {
     use core::task::Poll;
 
     use futures::{StreamExt, poll};
+    use ruststream::runtime::PublishExt;
     use ruststream::{
-        AckError, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishPolicy, Publisher,
-        Settle, Subscriber, SubscriptionSource,
+        AckError, ConnectedBroker, IncomingMessage, Outgoing, PublishPolicy, Serialized, Settle,
+        Subscriber, SubscriptionSource,
     };
 
     use super::*;
     use crate::heap::publisher::MqttPublish;
     use crate::heap::source::MqttTopic;
     use crate::{MqttConfig, MqttPublisher};
+
+    /// What a test publishes, to the topic it names.
+    #[derive(Outgoing, Serialized)]
+    struct Frame(&'static [u8]);
 
     async fn connected() -> ConnectedMqttBroker {
         let (broker, _runner) = MqttBroker::new(MqttConfig::new("127.0.0.1:1883"));
@@ -361,7 +366,9 @@ mod tests {
 
     async fn send(publisher: &MqttPublisher, topic: &str, payload: &'static [u8]) {
         publisher
-            .publish(OutgoingMessage::new(topic, payload), None)
+            .message(&Frame(payload))
+            .to(topic)
+            .publish()
             .await
             .expect("the server takes the publish");
     }
@@ -560,7 +567,9 @@ mod tests {
             assert!(matches!(delivery.ack().await, Err(AckError::Broker(_))));
             // The publisher made before the shutdown errors rather than succeeding silently.
             assert!(
-                once.publish(OutgoingMessage::new("q/t", b"late"), None)
+                once.message(&Frame(b"late"))
+                    .to("q/t")
+                    .publish()
                     .await
                     .is_err()
             );

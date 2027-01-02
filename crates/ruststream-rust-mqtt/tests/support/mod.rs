@@ -9,9 +9,8 @@ use std::hash::{BuildHasher, Hasher};
 
 use embedded_io_adapters::tokio_1::FromTokio;
 use futures::StreamExt;
-use ruststream::{
-    Broker, OutgoingMessage, PublishPolicy, Publisher, Subscriber, SubscriptionSource,
-};
+use ruststream::runtime::PublishExt;
+use ruststream::{Broker, Outgoing, PublishPolicy, Serialized, Subscriber, SubscriptionSource};
 use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttMessage, MqttPublish, MqttPublisher,
     MqttSubscriber, MqttTopic, Network, Qos,
@@ -139,11 +138,18 @@ pub(crate) async fn publisher_of(
     policy.pair(connected).await.expect("the policy pairs")
 }
 
+/// What a test publishes, to the topic it names.
+#[derive(Outgoing, Serialized)]
+pub(crate) struct Frame(pub(crate) Vec<u8>);
+
 /// Publishes `payload` to `topic`.
 pub(crate) async fn publish(publisher: &MqttPublisher, topic: &str, payload: &[u8]) {
     timeout(
         WAIT,
-        publisher.publish(OutgoingMessage::new(topic, payload), None),
+        publisher
+            .message(&Frame(payload.to_vec()))
+            .to(topic)
+            .publish(),
     )
     .await
     .expect("the publish finishes in time")

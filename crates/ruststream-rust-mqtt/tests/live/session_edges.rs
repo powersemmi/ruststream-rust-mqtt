@@ -2,12 +2,13 @@
 //! and what the handles answer after a shutdown.
 
 use futures::StreamExt;
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher, Subscriber};
+use ruststream::runtime::{PublishError, PublishExt};
+use ruststream::{Broker, ConnectedBroker, Subscriber};
 use ruststream_rust_mqtt::{MqttConfig, MqttError, MqttPublish, Qos};
 
 use crate::support::{
-    auth_stand, connect, live_broker, live_broker_with, made_up_password, open, publisher_of,
-    stand, topic, unique_client_id,
+    Frame, auth_stand, connect, live_broker, live_broker_with, made_up_password, open,
+    publisher_of, stand, topic, unique_client_id,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,14 +53,22 @@ async fn after_a_shutdown_a_publish_is_refused_and_a_stream_ends() {
     connected.shutdown().await.expect("the session ends");
 
     let refused = publisher
-        .publish(OutgoingMessage::new(&topic, b"too late"), None)
+        .message(&Frame(b"too late".to_vec()))
+        .to(&topic)
+        .publish()
         .await
         .expect_err("a publish after shutdown is refused");
-    assert!(matches!(refused.error(), MqttError::NotConnected));
-    let message = refused
-        .into_message()
-        .expect("the refusal hands the message back");
-    assert_eq!(message.payload(), b"too late");
+    let PublishError::Publish {
+        source: MqttError::NotConnected,
+        message: Some(message),
+    } = refused
+    else {
+        panic!("the refusal hands the message back: {refused:?}");
+    };
+    assert_eq!(
+        message.payload().map(AsRef::as_ref),
+        Some(b"too late".as_slice())
+    );
 
     let mut deliveries = core::pin::pin!(subscriber.stream());
     assert!(
