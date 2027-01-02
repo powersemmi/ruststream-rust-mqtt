@@ -85,6 +85,16 @@ pub enum MqttError {
         /// The largest packet the broker's buffers and the server take.
         capacity: usize,
     },
+    /// The server sent more `QoS` 1 and 2 messages than the receive maximum it was given, so a
+    /// delivery found no receive buffer or no place to wait for its subscription. The session
+    /// ended, with a DISCONNECT of reason code 0x93.
+    #[error(
+        "the mqtt server sent more QoS 1 and 2 messages than the receive maximum of {maximum} it was given"
+    )]
+    ReceiveMaximumExceeded {
+        /// The receive maximum the client announced.
+        maximum: usize,
+    },
     /// The broker is not connected.
     #[error("the mqtt broker is not connected")]
     NotConnected,
@@ -166,6 +176,9 @@ impl MqttError {
             Self::NoFreeSubscription { .. } => ("every mqtt subscription is open", 10),
             Self::NoAnswer { .. } => ("the mqtt server sent no answer", 11),
             Self::NotSent(_) => ("an mqtt publish was not sent", 12),
+            Self::ReceiveMaximumExceeded { .. } => {
+                ("the mqtt server exceeded the receive maximum", 13)
+            }
         }
     }
 }

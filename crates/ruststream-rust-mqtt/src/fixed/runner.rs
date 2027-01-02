@@ -4,11 +4,10 @@
 //! The runner waits for the app to connect the broker, opens the connection, and then serves one
 //! loop: packets from the server, commands from the broker's handles, and the keep-alive timer.
 //! A packet is read straight into a receive buffer, exactly as long as its fixed header says, so
-//! a PUBLISH stays where it arrived: the buffer moves into the delivery, which borrows its topic
-//! and payload from it. The reader keeps one buffer to read into, so a PUBLISH leaves it for a
-//! free one. While none is free the runner stops reading, unless an answer of the server is
-//! awaited: the answer stands behind the deliveries, so it reads on, drops the `QoS` 0 ones that
-//! find no buffer, and gives a `QoS` 1 or 2 one the buffer of a queued `QoS` 0 delivery.
+//! a PUBLISH stays where it arrived: every subscription it reaches gets a read of that buffer and
+//! borrows the topic and payload from it. The connection is always read. The reader keeps one
+//! buffer to read into and hands one on only when another is free: a `QoS` 0 delivery that finds
+//! none is dropped, and a `QoS` 1 or 2 one takes the buffer of a queued `QoS` 0 delivery.
 
 use core::fmt;
 use core::future::{Future, poll_fn};
@@ -22,6 +21,7 @@ use embedded_io_async::{Read, Write};
 use heapless::Vec as FixedVec;
 use ruststream::diagnostics::warn;
 use ruststream::{HEADER_BYTES, HEADER_ENTRIES};
+use spin::rwlock::RwLockWriteGuard;
 use zzq_proto::packet::decode_body;
 use zzq_proto::property::{MAXIMUM_PACKET_SIZE, RECEIVE_MAXIMUM, SERVER_KEEP_ALIVE};
 use zzq_proto::{Packet, PacketType, Version, fixed_header};
@@ -31,7 +31,8 @@ use crate::fixed::config::MqttConfig;
 use crate::fixed::deadline::{Armed, Published, elapsed};
 use crate::fixed::error::{Awaited, MqttError};
 use crate::fixed::state::{
-    Command, Held, IN_FLIGHT, InboundLease, Link, Mode, Name, OutboundLease, Sent, shares,
+    Command, Delivery, Filling, Held, IN_FLIGHT, Link, Mode, Name, OutboundLease, Sent, Table,
+    shares,
 };
 use crate::fixed::wire::{self, Unreadable};
 use crate::network::Network;
@@ -102,8 +103,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 }
 
 /// The receive buffer the runner reads the next packet into, and how much of it holds bytes.
-struct Reader<const MESSAGES: usize, const PACKET: usize> {
-    buffer: Option<InboundLease<MESSAGES, PACKET>>,
+struct Reader<const PACKET: usize> {
+    buffer: Option<Filling<PACKET>>,
     filled: usize,
 }
 
@@ -114,7 +115,7 @@ struct Framed {
     len: usize,
 }
 
-impl<const MESSAGES: usize, const PACKET: usize> Reader<MESSAGES, PACKET> {
+impl<const PACKET: usize> Reader<PACKET> {
     const fn new() -> Self {
         Self {
             buffer: None,
@@ -122,15 +123,15 @@ impl<const MESSAGES: usize, const PACKET: usize> Reader<MESSAGES, PACKET> {
         }
     }
 
-    /// Reads until a whole packet sits in the buffer, taking a free receive buffer first if the
-    /// reader holds none. It reads no byte past the packet, so the next one starts at the front
+    /// Reads until a whole packet sits in the buffer, taking a receive buffer first if the
+    /// reader has none yet, which is the case at the start of the session alone. It reads no byte past the packet, so the next one starts at the front
     /// of the next buffer.
     ///
     /// # Cancel safety
     ///
     /// Cancel-safe, given a cancel-safe read of the stream: what was read stays in the buffer
     /// and the next call goes on from there.
-    async fn fill<Stream: Read, const SUBSCRIPTIONS: usize>(
+    async fn fill<Stream: Read, const MESSAGES: usize, const SUBSCRIPTIONS: usize>(
         &mut self,
         link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
         stream: &mut Stream,
@@ -138,7 +139,12 @@ impl<const MESSAGES: usize, const PACKET: usize> Reader<MESSAGES, PACKET> {
         loop {
             let buffer = match &mut self.buffer {
                 Some(buffer) => buffer,
-                held @ None => held.insert(link.inbound.take().await),
+                held @ None => {
+                    let Some(free) = link.free_buffer() else {
+                        unreachable!("no delivery exists before the session");
+                    };
+                    held.insert(free)
+                }
             };
             let bytes = &mut buffer.bytes;
             let want = match fixed_header(&bytes[..self.filled]) {
@@ -179,14 +185,11 @@ impl<const MESSAGES: usize, const PACKET: usize> Reader<MESSAGES, PACKET> {
         }
     }
 
-    /// The buffer holding the packet just read, for a delivery to keep; the next packet is read
-    /// into `spare`.
-    fn swap(
-        &mut self,
-        spare: InboundLease<MESSAGES, PACKET>,
-    ) -> Option<InboundLease<MESSAGES, PACKET>> {
+    /// The buffer holding the packet just read, as a delivery; the next packet is read into
+    /// `spare`.
+    fn swap(&mut self, spare: Filling<PACKET>) -> Option<Delivery<PACKET>> {
         self.filled = 0;
-        self.buffer.replace(spare)
+        self.buffer.replace(spare).map(RwLockWriteGuard::downgrade)
     }
 
     /// The packet just read, done with: the buffer reads the next one.
@@ -238,7 +241,9 @@ async fn session<
         let len = wire::connect(&mut buffer.bytes, config, receive_maximum, PACKET)?;
         write(&mut stream, &buffer.bytes[..len]).await?;
     }
-    let mut reader = Reader::<MESSAGES, PACKET>::new();
+    // One session per `MqttState` (`connect` consumes the broker), so no delivery holds a buffer
+    // when the reader takes its first.
+    let mut reader = Reader::new();
     let framed = reader.fill(link, &mut stream).await?;
     let (keep_alive, server_receive, server_maximum) = {
         let bytes = reader.bytes();
@@ -284,16 +289,31 @@ async fn session<
     )
     .await;
     state.published.report();
-    if served.is_ok() {
+    let reason = match served {
+        Ok(()) => Some(wire::NORMAL_DISCONNECTION),
+        // The server's own log names the cause too.
+        Err(MqttError::ReceiveMaximumExceeded { .. }) => Some(wire::RECEIVE_MAXIMUM_EXCEEDED),
+        Err(_) => None,
+    };
+    if let Some(reason) = reason {
         // The session is over whichever way the DISCONNECT goes.
         let mut buf = [0; 4];
-        let len = wire::disconnect(&mut buf);
-        if write(&mut stream, &buf[..len]).await.is_ok() {
-            N::close(stream).await;
+        let len = wire::disconnect(&mut buf, reason);
+        if served.is_ok() {
+            if write(&mut stream, &buf[..len]).await.is_ok() {
+                N::close(stream).await;
+            }
+        } else {
+            // A server that has broken the protocol may not be reading either. The write flushes,
+            // and the connection is dropped after it.
+            select(write(&mut stream, &buf[..len]), N::sleep(LAST_WORD)).await;
         }
     }
     served
 }
+
+/// How long the DISCONNECT of a session ended by a protocol error may take.
+const LAST_WORD: Duration = Duration::from_secs(1);
 
 /// Whether the session goes on after a step.
 enum Step {
@@ -310,23 +330,15 @@ enum Stage {
     Received,
 }
 
-/// A PUBLISH that reached several subscriptions: each gets a copy in a receive buffer of its own,
-/// and the first one keeps the buffer the packet arrived in.
-struct Copying<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> {
-    source: InboundLease<MESSAGES, PACKET>,
-    targets: FixedVec<usize, SUBSCRIPTIONS>,
-    next: usize,
-}
-
 /// What the runner keeps between the steps of one session.
 struct State<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> {
     /// Subscribes the server has not answered yet, by packet identifier.
     subscribing: FixedVec<(u16, Held), IN_FLIGHT>,
     /// The `QoS` 2 deliveries the server has not released yet.
     exactly_once: FixedVec<(u16, Stage), MESSAGES>,
-    copying: Option<Copying<MESSAGES, PACKET, SUBSCRIPTIONS>>,
-    /// A PUBLISH waits in the reader's buffer for a free one to take its place.
-    stalled: bool,
+    /// The `QoS` 1 and 2 packets several subscriptions read and have not all settled: the packet
+    /// identifier and the settlements still owed before the server gets its acknowledgement.
+    split: FixedVec<(u16, u16), MESSAGES>,
     drops: Drops,
     published: Published,
     /// A handle waits for a packet identifier, as far as the runner has heard.
@@ -340,8 +352,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         Self {
             subscribing: FixedVec::new(),
             exactly_once: FixedVec::new(),
-            copying: None,
-            stalled: false,
+            split: FixedVec::new(),
             drops: Drops::new(),
             published: Published::new(),
             wanted: false,
@@ -374,14 +385,20 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         self.exactly_once.retain(|(held, _)| *held != packet);
     }
 
-    /// Whether a delivery waits for a buffer, which stops the reading.
-    const fn waits_for_a_buffer(&self) -> bool {
-        self.stalled || self.copying.is_some()
-    }
-
-    /// Whether an answer of the server is awaited, behind the deliveries it sent before it.
-    fn awaits_an_answer(&self, link: &Link<MESSAGES, PACKET, SUBSCRIPTIONS>) -> bool {
-        !self.subscribing.is_empty() || link.identifier_is_wanted()
+    /// Counts one subscription's settlement of `packet`, and says whether the server gets its
+    /// acknowledgement now: at once for a packet one subscription reads, and with the last
+    /// settlement for a shared one. A part dropped without a settlement leaves the packet
+    /// unacknowledged, for a resumed session to bring again.
+    fn settles(&mut self, packet: u16) -> bool {
+        let Some(at) = self.split.iter().position(|(held, _)| *held == packet) else {
+            return true;
+        };
+        self.split[at].1 -= 1;
+        let last = self.split[at].1 == 0;
+        if last {
+            self.split.swap_remove(at);
+        }
+        last
     }
 }
 
@@ -398,9 +415,8 @@ async fn ping_after<N: Network>(keep_alive: Duration) {
 }
 
 /// What woke the serving loop.
-enum Woken<const MESSAGES: usize, const PACKET: usize> {
+enum Woken<const PACKET: usize> {
     Packet(Result<Framed, MqttError>),
-    Buffer(InboundLease<MESSAGES, PACKET>),
     Command(Command<PACKET>),
     Ping,
     /// The oldest SUBSCRIBE has waited for its SUBACK past the keep-alive.
@@ -419,7 +435,7 @@ async fn serve<
 >(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     stream: &mut Stream,
-    reader: &mut Reader<MESSAGES, PACKET>,
+    reader: &mut Reader<PACKET>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
     keep_alive: Duration,
 ) -> Result<(), MqttError> {
@@ -435,14 +451,6 @@ async fn serve<
     let mut lapsed = false;
     let mut packets = 0;
     loop {
-        if state.drops.is_due() && !state.awaits_an_answer(link) {
-            Drops::report(state.drops.due());
-        }
-        if state.waits_for_a_buffer() && give_buffer(link, reader, state, None) {
-            // A dropped delivery leaves the read ready at once: the other tasks of the executor
-            // get their turn here.
-            yield_now().await;
-        }
         let oldest = state.subscribing.first().map(|(packet, _)| *packet);
         suback_armed.arm(oldest.filter(|_| limited), suback.as_mut(), || {
             N::sleep(keep_alive)
@@ -473,7 +481,7 @@ async fn serve<
         // both are looked at before the socket. A turn of its own, and not a branch of the read:
         // the reads between two turns carry nothing of it.
         let mut turn = None;
-        if packets == PACKETS_IN_A_ROW && !state.waits_for_a_buffer() {
+        if packets == PACKETS_IN_A_ROW {
             packets = 0;
             yield_now().await;
             turn = match link.commands.try_receive() {
@@ -485,15 +493,6 @@ async fn serve<
         }
         let woken = if let Some(woken) = turn {
             woken
-        } else if state.waits_for_a_buffer() {
-            let work = select3(link.inbound.take(), link.commands.receive(), ping.as_mut());
-            match select(overdue, work).await {
-                Either::First(Either::First(())) => Woken::SubackOverdue,
-                Either::First(Either::Second(())) => Woken::IdentifierOverdue,
-                Either::Second(Either3::First(buffer)) => Woken::Buffer(buffer),
-                Either::Second(Either3::Second(command)) => Woken::Command(command),
-                Either::Second(Either3::Third(())) => Woken::Ping,
-            }
         } else {
             let work = select3(
                 reader.fill(link, stream),
@@ -512,10 +511,6 @@ async fn serve<
             Woken::Packet(framed) => {
                 packets += 1;
                 on_packet(link, stream, reader, state, framed?).await?
-            }
-            Woken::Buffer(buffer) => {
-                give_buffer(link, reader, state, Some(buffer));
-                Step::Continue
             }
             // Nothing is written for it, so the ping is not put off.
             Woken::Command(Command::IdentifierWanted) => {
@@ -614,7 +609,7 @@ async fn on_packet<
 >(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     stream: &mut Stream,
-    reader: &mut Reader<MESSAGES, PACKET>,
+    reader: &mut Reader<PACKET>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
     framed: Framed,
 ) -> Result<Step, MqttError> {
@@ -744,7 +739,7 @@ async fn deliver<
 >(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     stream: &mut Stream,
-    reader: &mut Reader<MESSAGES, PACKET>,
+    reader: &mut Reader<PACKET>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
     framed: Framed,
 ) -> Result<(), MqttError> {
@@ -791,199 +786,140 @@ async fn deliver<
             None => {}
         }
     }
-    if let Some(spare) = link.inbound.try_take() {
-        if let Some(delivery) = reader.swap(spare) {
-            route(link, state, delivery);
+    // The reader hands its buffer on only when it has another to read into.
+    let mut spare = link.free_buffer();
+    if spare.is_none() {
+        // The handlers of this executor have not run since the packets before this one arrived:
+        // they get their turn before anything is dropped. Without it quick handlers lose every
+        // `QoS` 0 delivery of a burst that does not fit the buffers.
+        yield_now().await;
+        spare = link.free_buffer();
+    }
+    if spare.is_none() {
+        let reached = reader.buffer.as_ref().map(|waiting| {
+            link.table.lock(|table| {
+                table
+                    .borrow()
+                    .reached(&waiting.identifiers, waiting.topic())
+            })
+        });
+        if qos == Qos::AtMostOnce {
+            // One nobody takes needs no buffer and counts for nobody.
+            if let Some(Some(target)) = reached {
+                let bytes = reader
+                    .buffer
+                    .as_ref()
+                    .map_or(0, |held| held.payload().len());
+                count_drop(link, state, target, bytes);
+            }
+            reader.consume();
+            return Ok(());
         }
-    } else {
-        state.stalled = true;
-        if give_buffer(link, reader, state, None) {
-            yield_now().await;
+        if let Some((subscription, bytes)) = link.evict_qos0() {
+            count_drop(link, state, subscription, bytes);
+            spare = link.free_buffer();
         }
     }
-    Ok(())
+    let Some(spare) = spare else {
+        // The handlers hold at most their share of `QoS` 0, and the server at most the receive
+        // maximum: one of the two counts is broken.
+        return Err(over_the_maximum::<MESSAGES>());
+    };
+    match reader.swap(spare) {
+        Some(delivery) => route(link, state, delivery),
+        None => Ok(()),
+    }
 }
 
-/// Routes `delivery` to the subscriptions it was sent for.
+/// The error of a session whose server sent more `QoS` 1 and 2 messages than it was allowed.
+const fn over_the_maximum<const MESSAGES: usize>() -> MqttError {
+    MqttError::ReceiveMaximumExceeded {
+        maximum: shares(MESSAGES).server,
+    }
+}
+
+/// Routes `delivery` to the subscriptions it was sent for, which read one buffer.
 fn route<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    delivery: InboundLease<MESSAGES, PACKET>,
-) {
+    delivery: Delivery<PACKET>,
+) -> Result<(), MqttError> {
     let (qos, packet) = (delivery.qos, delivery.packet);
     if qos == Qos::ExactlyOnce {
         state.set_stage(packet, Stage::Delivered);
     }
     let mut targets = FixedVec::<usize, SUBSCRIPTIONS>::new();
-    let routed = link.table.lock(|table| {
+    link.table.lock(|table| {
         let mut table = table.borrow_mut();
         table.reach(&delivery.identifiers, delivery.topic(), |member, _| {
             let _ = targets.push(member);
         });
-        match targets[..] {
+        let Some((&first, rest)) = targets.split_first() else {
             // A `QoS` 0 delivery nobody takes is gone, as at-most-once allows; an acknowledged
             // one waits for its subscription. It is held under the lock that found no route, so
             // a subscription that joins finds it.
-            [] => {
-                if qos != Qos::AtMostOnce {
-                    table.hold(delivery);
-                }
-                None
+            if qos != Qos::AtMostOnce && !table.hold(delivery) {
+                return Err(over_the_maximum::<MESSAGES>());
             }
-            [only] => {
-                table.push(only, delivery);
-                None
-            }
-            _ => Some(delivery),
+            return Ok(());
+        };
+        if !rest.is_empty() {
+            share(link, state, &mut table, rest, &delivery)?;
         }
-    });
-    let Some(delivery) = routed else {
-        return;
-    };
-    state.copying = Some(Copying {
-        source: delivery,
-        targets,
-        next: 1,
-    });
-    // The copies take free buffers as they come; the loop waits for each one while it serves the
-    // handles.
-    while let Some(copy) = link.inbound.try_take() {
-        next_copy(link, state, Some(copy));
-        if state.copying.is_none() {
-            break;
-        }
-    }
+        table.push(first, delivery);
+        Ok(())
+    })
 }
 
-/// Moves on the delivery that waits for a buffer: with `spare` or a free one where there is one,
-/// and while an answer is awaited by dropping a `QoS` 0 delivery, which the return says.
-fn give_buffer<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
-    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    reader: &mut Reader<MESSAGES, PACKET>,
-    state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    spare: Option<InboundLease<MESSAGES, PACKET>>,
-) -> bool {
-    let spare = spare.or_else(|| link.inbound.try_take());
-    if let Some(copying) = &state.copying {
-        let (qos, bytes) = (copying.source.qos, copying.source.payload().len());
-        let target = copying.targets[copying.next];
-        if spare.is_some() {
-            next_copy(link, state, spare);
-            return false;
-        }
-        if !state.awaits_an_answer(link) {
-            return false;
-        }
-        if qos == Qos::AtMostOnce {
-            count_drop(link, state, target, bytes);
-            next_copy(link, state, None);
-            return true;
-        }
-        let evicted = evict(link, state);
-        let dropped = evicted.is_some();
-        if dropped {
-            next_copy(link, state, evicted);
-        }
-        return dropped;
-    }
-    let Some(waiting) = reader.buffer.as_ref().filter(|_| state.stalled) else {
-        return false;
-    };
-    if let Some(spare) = spare {
-        state.stalled = false;
-        if let Some(delivery) = reader.swap(spare) {
-            route(link, state, delivery);
-        }
-        return false;
-    }
-    let (qos, bytes) = (waiting.qos, waiting.payload().len());
-    let reached = link.table.lock(|table| {
-        table
-            .borrow()
-            .reached(&waiting.identifiers, waiting.topic())
-    });
-    // A `QoS` 0 delivery nobody takes needs no buffer.
-    if qos == Qos::AtMostOnce {
-        if let Some(target) = reached {
-            if !state.awaits_an_answer(link) {
-                return false;
-            }
-            count_drop(link, state, target, bytes);
-        }
-        state.stalled = false;
-        reader.consume();
-        return reached.is_some();
-    }
-    if !state.awaits_an_answer(link) {
-        return false;
-    }
-    let Some(evicted) = evict(link, state) else {
-        return false;
-    };
-    state.stalled = false;
-    if let Some(delivery) = reader.swap(evicted) {
-        route(link, state, delivery);
-    }
-    true
-}
-
-/// The buffer of a queued `QoS` 0 delivery, which is dropped for it.
-fn evict<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
+/// Gives each further subscription of a shared packet its own read of the buffer, and notes how
+/// many settlements the server's acknowledgement waits for.
+#[inline(never)]
+fn share<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
-) -> Option<InboundLease<MESSAGES, PACKET>> {
-    let (evicted, subscription) = link.table.lock(|table| table.borrow_mut().evict_qos0())?;
-    count_drop(link, state, subscription, evicted.payload().len());
-    Some(evicted)
+    table: &mut Table<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    rest: &[usize],
+    delivery: &Delivery<PACKET>,
+) -> Result<(), MqttError> {
+    if delivery.qos != Qos::AtMostOnce {
+        let parts = u16::try_from(rest.len() + 1).unwrap_or(u16::MAX);
+        if state.split.push((delivery.packet, parts)).is_err() {
+            return Err(over_the_maximum::<MESSAGES>());
+        }
+    }
+    let lock = link.lock_of(delivery);
+    for &target in rest {
+        let Some(read) = lock.try_read() else {
+            unreachable!("a buffer that is read takes another read");
+        };
+        table.push(target, read);
+    }
+    Ok(())
 }
 
-/// Counts a `QoS` 0 delivery of `bytes` dropped from `subscription`, and says so at the first of
-/// the session.
+/// Counts a `QoS` 0 delivery of `bytes` dropped from `subscription`. The first drop of the
+/// session is said at once, and the sum each time it has doubled.
+#[inline(never)]
 fn count_drop<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
     subscription: usize,
     bytes: usize,
 ) {
-    if state.drops.count() {
+    let first = state.drops.count();
+    // The line of the first stands for the sum of one.
+    let due = state.drops.due();
+    if first {
         let filter = link.table.lock(|table| table.borrow().filter(subscription));
         warn!(
             target: "ruststream::rust_mqtt",
             filter = %filter.as_str(),
             bytes = bytes,
             messages = MESSAGES,
-            "every receive buffer is held while the server's answer is awaited: QoS 0 deliveries are dropped; MESSAGES of `MqttState` sets how many there are"
+            "every receive buffer is held: QoS 0 deliveries are dropped; MESSAGES of `MqttState` sets how many there are"
         );
-    }
-}
-
-/// Fills `copy` with the next copy of the packet being copied, or passes that copy over where
-/// there is none, and hands the packet itself to its first subscription once every other has had
-/// its turn.
-fn next_copy<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
-    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    copy: Option<InboundLease<MESSAGES, PACKET>>,
-) {
-    let Some(copying) = state.copying.as_mut() else {
-        return;
-    };
-    if let Some(mut copy) = copy {
-        copy.copy_from(&copying.source);
-        // A copy settles nothing: the packet was sent once for every subscription, and the first
-        // owns the acknowledgement.
-        copy.packet = 0;
-        let target = copying.targets[copying.next];
-        link.table
-            .lock(|table| table.borrow_mut().push(target, copy));
-    }
-    copying.next += 1;
-    if copying.next == copying.targets.len()
-        && let Some(copying) = state.copying.take()
-    {
-        let owner = copying.targets[0];
-        link.table
-            .lock(|table| table.borrow_mut().push(owner, copying.source));
+    } else {
+        Drops::report(due);
     }
 }
 
@@ -1008,7 +944,7 @@ async fn on_command<
         } => {
             // An acknowledgement of a session that is gone names a packet the server no longer
             // waits for.
-            if session == link.session() {
+            if session == link.session() && state.settles(packet) {
                 match qos {
                     Qos::AtMostOnce => {}
                     Qos::AtLeastOnce => send_ack(stream, PacketType::PubAck, packet).await?,

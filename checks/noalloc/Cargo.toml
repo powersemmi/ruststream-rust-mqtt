@@ -32,6 +32,7 @@ embedded-io-async = "0.7"
 embassy-sync = "0.9"
 embassy-futures = "0.1.2"
 heapless = { version = "0.9", default-features = false }
+spin = { version = "0.12", default-features = false, features = ["rwlock", "portable_atomic"] }
 futures-core = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false }
 embassy-net = { version = "0.9", features = ["tcp", "dns", "proto-ipv4", "medium-ip"], optional = true }

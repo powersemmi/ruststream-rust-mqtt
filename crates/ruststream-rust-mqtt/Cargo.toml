@@ -36,6 +36,7 @@ compio = ["alloc", "ruststream/compio", "dep:compio"]
 testing = ["ruststream/testing", "dep:assert_no_alloc"]
 
 [dependencies]
+spin.workspace = true
 ruststream.workspace = true
 rust-mqtt = { workspace = true, features = ["v5", "alloc"], optional = true }
 # The protocol of the device variant: packets decode as views over the broker's own receive buffer

@@ -6,7 +6,7 @@ use ruststream::{AckError, Headers, IncomingMessage, Partitioned, Settle};
 
 use crate::PARTITION_KEY_HEADER;
 use crate::fixed::error::MqttError;
-use crate::fixed::state::{Command, InboundLease, Link, Mode};
+use crate::fixed::state::{Command, Delivery, Link, Mode};
 use crate::qos::Qos;
 
 /// One delivery of an MQTT subscription.
@@ -65,7 +65,7 @@ pub struct MqttMessage<
     #[cfg(feature = "testing")]
     _counted: Option<crate::fixed::testing::Counted<MESSAGES, PACKET, SUBSCRIPTIONS>>,
     link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    inbound: InboundLease<MESSAGES, PACKET>,
+    inbound: Delivery<PACKET>,
 }
 
 impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> fmt::Debug
@@ -84,7 +84,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     MqttMessage<MESSAGES, PACKET, SUBSCRIPTIONS>
 {
     pub(crate) fn new(
-        inbound: InboundLease<MESSAGES, PACKET>,
+        inbound: Delivery<PACKET>,
         link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     ) -> Self {
         Self {

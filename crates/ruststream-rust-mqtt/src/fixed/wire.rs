@@ -238,10 +238,16 @@ pub(crate) fn ping(buf: &mut [u8; 4]) -> usize {
     sink.written().map_or(0, <[u8]>::len)
 }
 
-/// Encodes a DISCONNECT that ends the session normally.
-pub(crate) fn disconnect(buf: &mut [u8; 4]) -> usize {
+/// The reason code of a DISCONNECT that ends the session as its user asked.
+pub(crate) const NORMAL_DISCONNECTION: u8 = 0;
+
+/// The reason code of a DISCONNECT that refuses a delivery past the receive maximum.
+pub(crate) const RECEIVE_MAXIMUM_EXCEEDED: u8 = 0x93;
+
+/// Encodes a DISCONNECT with `reason`.
+pub(crate) fn disconnect(buf: &mut [u8; 4], reason: u8) -> usize {
     let mut sink = SliceSink::new(buf);
-    encode::reason_only(PacketType::Disconnect, Version::V5, 0, &[], &mut sink);
+    encode::reason_only(PacketType::Disconnect, Version::V5, reason, &[], &mut sink);
     sink.written().map_or(0, <[u8]>::len)
 }
 

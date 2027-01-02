@@ -18,6 +18,8 @@ use embassy_sync::signal::Signal;
 use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use heapless::{Deque, Vec as FixedVec};
 use ruststream::Headers;
+use spin::RwLock;
+use spin::rwlock::{RwLockReadGuard, RwLockWriteGuard};
 
 use crate::fixed::error::MqttError;
 use crate::fixed::lease::{Lease, Pool};
@@ -86,23 +88,6 @@ impl<const PACKET: usize> Inbound<PACKET> {
     pub(crate) fn payload(&self) -> &[u8] {
         &self.bytes[self.payload.0..self.payload.1]
     }
-
-    /// Copies `other` into this buffer, for a second subscription the same packet reaches.
-    pub(crate) fn copy_from(&mut self, other: &Self) {
-        let end = other.payload.1.max(other.topic.1);
-        self.bytes[..end].copy_from_slice(&other.bytes[..end]);
-        self.topic = other.topic;
-        self.payload = other.payload;
-        self.headers.clone_from(&other.headers);
-        self.qos = other.qos;
-        self.packet = other.packet;
-        self.session = other.session;
-        self.identifiers.clone_from(&other.identifiers);
-        #[cfg(feature = "testing")]
-        {
-            self.counted = other.counted;
-        }
-    }
 }
 
 /// What a send buffer carries, which says what the runner does once it is written.
@@ -140,9 +125,12 @@ impl<const PACKET: usize> Outbound<PACKET> {
     }
 }
 
-/// A receive buffer out of the broker's pool.
-pub(crate) type InboundLease<const MESSAGES: usize, const PACKET: usize> =
-    Lease<Inbound<PACKET>, MESSAGES>;
+/// The receive buffer the runner writes a packet into.
+pub(crate) type Filling<const PACKET: usize> = RwLockWriteGuard<'static, Inbound<PACKET>>;
+
+/// A delivery: one read of a receive buffer. The subscriptions of one packet hold a read each, and
+/// the last one to go frees the buffer.
+pub(crate) type Delivery<const PACKET: usize> = RwLockReadGuard<'static, Inbound<PACKET>>;
 
 /// A send buffer out of the broker's pool.
 pub(crate) type OutboundLease<const PACKET: usize> = Lease<Outbound<PACKET>, OUTBOUND>;
@@ -155,8 +143,7 @@ pub(crate) enum Command<const PACKET: usize> {
     Ack { packet: u16, qos: Qos, session: u32 },
     /// Ends the session: a DISCONNECT, then every handle is told the broker is closed.
     Shutdown,
-    /// A handle started to wait for a packet identifier: the runner may have stopped reading,
-    /// and the answer that frees one has to be read.
+    /// A handle started to wait for a packet identifier, which starts the limit of the wait.
     IdentifierWanted,
 }
 
@@ -370,7 +357,7 @@ struct Subscription<const MESSAGES: usize, const PACKET: usize> {
     /// The order the subscriptions of one wire filter take their turns in.
     order: u32,
     /// Every receive buffer may wait here, so a push never finds it full.
-    queue: Deque<InboundLease<MESSAGES, PACKET>, MESSAGES>,
+    queue: Deque<Delivery<PACKET>, MESSAGES>,
     reader: WakerRegistration,
 }
 
@@ -386,6 +373,30 @@ impl<const MESSAGES: usize, const PACKET: usize> Subscription<MESSAGES, PACKET> 
             order: 0,
             queue: Deque::new(),
             reader: WakerRegistration::new(),
+        }
+    }
+
+    /// How many of the queued deliveries read `buffer`. Not inlined, here and below: a walk over
+    /// the subscriptions is unrolled, and this one is long.
+    #[inline(never)]
+    fn reads(&self, buffer: *const Inbound<PACKET>) -> usize {
+        let mut reads = 0;
+        for delivery in &self.queue {
+            reads += usize::from(core::ptr::eq(&**delivery, buffer));
+        }
+        reads
+    }
+
+    /// Takes the reads of `buffer` out of the queue.
+    #[inline(never)]
+    fn take_out(&mut self, buffer: *const Inbound<PACKET>) {
+        for _ in 0..self.queue.len() {
+            if let Some(delivery) = self.queue.pop_front()
+                && !core::ptr::eq(&*delivery, buffer)
+            {
+                // The deque had room for this one before it was taken out.
+                let _ = self.queue.push_back(delivery);
+            }
         }
     }
 
@@ -435,7 +446,7 @@ pub(crate) struct Table<const MESSAGES: usize, const PACKET: usize, const SUBSCR
     /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
     /// wait, unacknowledged, for the subscription that takes them; the session's receive maximum
     /// bounds how many there are.
-    held: Deque<InboundLease<MESSAGES, PACKET>, MESSAGES>,
+    held: Deque<Delivery<PACKET>, MESSAGES>,
     /// The `QoS` 0 deliveries the handlers hold, at most their share of the buffers: one more
     /// could leave no buffer for a delivery the server counts as in flight.
     qos0_in_handlers: usize,
@@ -530,10 +541,12 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         }
     }
 
-    /// Keeps a delivery no subscription takes yet.
-    pub(crate) fn hold(&mut self, delivery: InboundLease<MESSAGES, PACKET>) {
-        // The receive maximum bounds the held deliveries below the count of buffers.
-        let _ = self.held.push_back(delivery);
+    /// Keeps a delivery no subscription takes yet. Every one of them awaits an acknowledgement,
+    /// so one more than the receive maximum is refused: `false` then.
+    #[must_use]
+    pub(crate) fn hold(&mut self, delivery: Delivery<PACKET>) -> bool {
+        // The deque has room for a delivery in every buffer.
+        self.held.len() < shares(MESSAGES).server && self.held.push_back(delivery).is_ok()
     }
 
     /// Frees the entry `held`, with every delivery still waiting in it: their buffers go back to
@@ -602,33 +615,41 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         self.subscriptions[index].filter.clone()
     }
 
-    /// Takes the oldest `QoS` 0 delivery out of a queue that holds one, with the subscription it
-    /// waited for, for its buffer to take a delivery the server counts as in flight.
-    pub(crate) fn evict_qos0(&mut self) -> Option<(InboundLease<MESSAGES, PACKET>, usize)> {
-        for (index, entry) in self.subscriptions.iter_mut().enumerate() {
-            let waiting = entry.queue.len();
-            let Some(at) = entry
-                .queue
-                .iter()
-                .position(|delivery| delivery.qos == Qos::AtMostOnce)
-            else {
-                continue;
-            };
-            let mut evicted = None;
-            for position in 0..waiting {
-                let Some(delivery) = entry.queue.pop_front() else {
-                    break;
-                };
-                if position == at {
-                    evicted = Some(delivery);
-                } else {
-                    // The deque had room for this one before it was taken out.
-                    let _ = entry.queue.push_back(delivery);
+    /// Takes the oldest `QoS` 0 delivery whose every read is a queued one, out of every queue it
+    /// waits in, and gives the first subscription it waited for and its size. `readers` counts the
+    /// reads of a delivery's buffer.
+    ///
+    /// Plain loops in a function of its own: the road is rare, and it is what a device pays in
+    /// flash.
+    #[inline(never)]
+    fn evict_qos0(
+        &mut self,
+        readers: impl Fn(&Inbound<PACKET>) -> usize,
+    ) -> Option<(usize, usize)> {
+        let mut found = None;
+        'look: for (at, entry) in self.subscriptions.iter().enumerate() {
+            for delivery in &entry.queue {
+                let buffer = core::ptr::from_ref(&**delivery);
+                if delivery.qos == Qos::AtMostOnce && readers(delivery) == self.queued(buffer) {
+                    found = Some((at, buffer, delivery.payload().len()));
+                    break 'look;
                 }
             }
-            return evicted.map(|delivery| (delivery, index));
         }
-        None
+        let (first, buffer, bytes) = found?;
+        for entry in &mut self.subscriptions {
+            entry.take_out(buffer);
+        }
+        Some((first, bytes))
+    }
+
+    /// How many queued deliveries read `buffer`.
+    fn queued(&self, buffer: *const Inbound<PACKET>) -> usize {
+        let mut reads = 0;
+        for entry in &self.subscriptions {
+            reads += entry.reads(buffer);
+        }
+        reads
     }
 
     /// The member of the wire filter `identifier` whose turn it is.
@@ -678,7 +699,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 
     /// Hands `delivery` to the subscription at `index`.
-    pub(crate) fn push(&mut self, index: usize, delivery: InboundLease<MESSAGES, PACKET>) {
+    pub(crate) fn push(&mut self, index: usize, delivery: Delivery<PACKET>) {
         let entry = &mut self.subscriptions[index];
         // Every receive buffer fits in one queue.
         let _ = entry.queue.push_back(delivery);
@@ -698,7 +719,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 
     /// The oldest delivery of the entry at `index` for a handler, unless the handlers hold their
     /// share of `QoS` 0 deliveries and it is one of them.
-    fn hand_out(&mut self, index: usize) -> Option<InboundLease<MESSAGES, PACKET>> {
+    fn hand_out(&mut self, index: usize) -> Option<Delivery<PACKET>> {
         if !self.may_hand_out(index) {
             return None;
         }
@@ -725,7 +746,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         &mut self,
         held: Held,
         cx: &Context<'_>,
-    ) -> Poll<Option<Result<InboundLease<MESSAGES, PACKET>, MqttError>>> {
+    ) -> Poll<Option<Result<Delivery<PACKET>, MqttError>>> {
         if self.subscriptions[held.index].generation != held.generation {
             return Poll::Ready(None);
         }
@@ -744,7 +765,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 
     /// The next delivery of the entry `held` that waits already.
-    pub(crate) fn try_next(&mut self, held: Held) -> Option<InboundLease<MESSAGES, PACKET>> {
+    pub(crate) fn try_next(&mut self, held: Held) -> Option<Delivery<PACKET>> {
         if self.subscriptions[held.index].generation != held.generation {
             return None;
         }
@@ -793,7 +814,8 @@ pub(crate) struct Link<const MESSAGES: usize, const PACKET: usize, const SUBSCRI
     /// The runner's answer to a `shutdown`.
     pub(crate) closed: Signal<Lock, ()>,
     pub(crate) commands: Channel<Lock, Command<PACKET>, COMMANDS>,
-    pub(crate) inbound: Pool<Inbound<PACKET>, MESSAGES>,
+    /// The receive buffers. A free one is one that takes a write.
+    inbound: [RwLock<Inbound<PACKET>>; MESSAGES],
     pub(crate) outbound: Pool<Outbound<PACKET>, OUTBOUND>,
     answers: Mutex<Lock, RefCell<[Answer<PACKET>; OUTBOUND]>>,
     /// The server's answer to each subscription's SUBSCRIBE, with the generation it was for.
@@ -819,7 +841,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             connected: Signal::new(),
             closed: Signal::new(),
             commands: Channel::new(),
-            inbound: Pool::new(),
+            inbound: [const { RwLock::new(Inbound::new()) }; MESSAGES],
             outbound: Pool::new(),
             answers: Mutex::new(RefCell::new(
                 [const {
@@ -836,6 +858,43 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             #[cfg(feature = "testing")]
             harness: Harness::new(),
         }
+    }
+
+    /// A free receive buffer, or `None` while every one is read or written.
+    #[inline(always)]
+    pub(crate) fn free_buffer(&'static self) -> Option<Filling<PACKET>> {
+        // The counts are plain loads; a try is an atomic update, which a target without
+        // compare-and-swap does in a critical section.
+        self.inbound.iter().find_map(|buffer| {
+            (buffer.reader_count() == 0 && buffer.writer_count() == 0)
+                .then(|| buffer.try_write())
+                .flatten()
+        })
+    }
+
+    /// The lock of the buffer `delivery` reads.
+    pub(crate) fn lock_of(
+        &'static self,
+        delivery: &Inbound<PACKET>,
+    ) -> &'static RwLock<Inbound<PACKET>> {
+        let Some(lock) = self
+            .inbound
+            .iter()
+            .find(|lock| core::ptr::eq(lock.as_mut_ptr(), delivery))
+        else {
+            unreachable!("a delivery reads one of the broker's receive buffers");
+        };
+        lock
+    }
+
+    /// Takes a queued `QoS` 0 delivery no handler holds out of every queue it waits in, for its
+    /// buffer, and gives one of the subscriptions it waited for and its size.
+    pub(crate) fn evict_qos0(&'static self) -> Option<(usize, usize)> {
+        self.table.lock(|table| {
+            table
+                .borrow_mut()
+                .evict_qos0(|delivery| self.lock_of(delivery).reader_count())
+        })
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -1075,10 +1134,11 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 ///   settles it, so this is how many deliveries wait or are in hand at once. One buffer is the
 ///   one the runner reads into, and the session asks the server to keep at most half of the
 ///   others, rounded up, `QoS` 1 and 2 deliveries in flight; the handlers hold the rest of them,
-///   rounded down, in `QoS` 0 deliveries at once. While every buffer is held the runner stops
-///   reading the connection, unless an answer of the server is awaited: then it reads on, drops
-///   the `QoS` 0 deliveries that find no buffer and logs their count. At least three, one to read
-///   into, one for the server and one for a handler: fewer does not compile.
+///   rounded down, in `QoS` 0 deliveries at once. The connection is always read: a `QoS` 0
+///   delivery that finds no free buffer is dropped, a `QoS` 1 or 2 one takes the buffer of a
+///   queued `QoS` 0 delivery, and the count of the dropped is logged. A packet several
+///   subscriptions read takes one buffer. At least three, one to read into, one for the server and
+///   one for a handler: fewer does not compile.
 /// - `PACKET`: the bytes of each receive and send buffer, the largest packet in either direction.
 ///   The session announces it to the server as its maximum packet size, so the server never
 ///   sends a larger one, and a larger publish is refused before it is sent.
@@ -1108,7 +1168,6 @@ pub struct MqttState<
     const SUBSCRIPTIONS: usize = 8,
 > {
     link: Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    inbound: [Inbound<PACKET>; MESSAGES],
     outbound: [Outbound<PACKET>; OUTBOUND],
 }
 
@@ -1148,21 +1207,13 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         }
         Self {
             link: Link::new(),
-            inbound: [const { Inbound::new() }; MESSAGES],
             outbound: [const { Outbound::new() }; OUTBOUND],
         }
     }
 
     /// Hands every buffer to its pool and returns the state the handles share.
     pub(crate) fn split(&'static mut self) -> &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS> {
-        let Self {
-            link,
-            inbound,
-            outbound,
-        } = self;
-        for buffer in inbound.iter_mut() {
-            link.inbound.put(buffer);
-        }
+        let Self { link, outbound } = self;
         for (index, buffer) in outbound.iter_mut().enumerate() {
             buffer.index = index;
             link.outbound.put(buffer);

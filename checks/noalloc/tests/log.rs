@@ -1,5 +1,5 @@
 //! What the runner says in the log: the drops of `QoS` 0 deliveries (one line at the first drop,
-//! and the total when the wait ends), and the publishes a session leaves unacknowledged. A binary
+//! the total each time it has doubled, and the rest when the session ends), and the publishes a session leaves unacknowledged. A binary
 //! of its own, since the logger is the process's.
 
 // The helpers are shared with the suite; this binary uses some of them.
@@ -67,10 +67,10 @@ macro_rules! drive {
     }};
 }
 
-#[tokio::test]
-async fn a_wait_that_drops_says_so_once_and_sums_up() {
-    capture();
-
+/// The lines of one session whose only subscription drops `drops` deliveries before the
+/// connection is lost.
+async fn drop_lines(drops: u8) -> Vec<String> {
+    LINES.with_borrow_mut(Vec::clear);
     let (stream, mut server) = duplex(16 * 1024);
     let config = MqttConfig::new("mqtt://server:1883").client_id("drops");
     let (broker, runner) = MqttBroker::new(state::<4, 128, 2>(), config);
@@ -82,39 +82,65 @@ async fn a_wait_that_drops_says_so_once_and_sums_up() {
     let connected = drive!(runner, broker.connect()).expect("the broker connects");
     sent(&mut server).await;
 
-    let mut subscribers = Vec::new();
-    for (name, backlog) in [("a", 40), ("b", 0)] {
-        let mut opening = pin!(MqttTopic::new(name).subscribe(&connected));
-        assert!(poll!(&mut opening).is_pending());
-        assert!(poll!(&mut runner).is_pending());
-        let (_, body) = sent(&mut server).await;
+    let mut opening = pin!(MqttTopic::new("a").subscribe(&connected));
+    assert!(poll!(&mut opening).is_pending());
+    assert!(poll!(&mut runner).is_pending());
+    let (_, body) = sent(&mut server).await;
+    server
+        .write_all(&[0x90, 4, body[0], body[1], 0, 0])
+        .await
+        .expect("the SUBACK");
+    let subscriber = drive!(runner, opening).expect("the subscription opens");
+    // Three have a buffer beside the reader's.
+    for number in 0..3 + drops {
         server
-            .write_all(&[0x90, 4, body[0], body[1], 0, 0])
+            .write_all(&publish_packet("a", &[1], None, &[number]))
             .await
-            .expect("the SUBACK");
-        for number in 0..backlog {
-            server
-                .write_all(&publish_packet("a", &[1], None, &[number]))
-                .await
-                .expect("a delivery");
-        }
-        subscribers.push(drive!(runner, opening).expect("the subscription opens"));
+            .expect("a delivery");
     }
-    // The second SUBSCRIBE is answered behind the backlog of the first.
-    for _ in 0..4 {
+    for _ in 0..64 {
+        assert!(poll!(&mut runner).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(server);
+    for _ in 0..8 {
         assert!(poll!(&mut runner).is_pending());
     }
+    drop(subscriber);
+    LINES.with_borrow(|lines| {
+        lines
+            .iter()
+            .filter(|line| line.contains("dropped"))
+            .cloned()
+            .collect()
+    })
+}
 
-    let lines = LINES.with_borrow(Clone::clone);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(
-        lines[0].contains("filter=a")
-            && lines[0].contains("bytes=1")
-            && lines[0].contains("messages=4"),
-        "{lines:?}"
-    );
-    // Three of the forty have a buffer beside the reader's.
-    assert!(lines[1].contains("dropped=37"), "{lines:?}");
+#[tokio::test]
+async fn drops_are_said_at_the_first_each_doubling_and_the_end_of_the_session() {
+    capture();
+
+    for (drops, sums) in [
+        (1, &[][..]),
+        (2, &[2]),
+        (3, &[2, 3]),
+        (4, &[2, 4]),
+        (9, &[2, 4, 8, 9]),
+    ] {
+        let lines = drop_lines(drops).await;
+        assert!(
+            lines[0].contains("filter=a")
+                && lines[0].contains("bytes=1")
+                && lines[0].contains("messages=4"),
+            "{lines:?}"
+        );
+        let said: Vec<_> = lines[1..]
+            .iter()
+            .map(|line| line.split("dropped=").nth(1).expect("a sum").to_owned())
+            .collect();
+        let expected: Vec<_> = sums.iter().map(ToString::to_string).collect();
+        assert_eq!(said, expected, "{drops} drops: {lines:?}");
+    }
 }
 
 #[tokio::test]

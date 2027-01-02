@@ -1,10 +1,10 @@
 //! [`Pool`] and [`Lease`]: buffers the broker owns, handed out one at a time and returned when the
 //! holder drops them.
 //!
-//! The buffers are parts of a `static` the board declares, so a buffer moves between the runner,
-//! the queues and the deliveries as a `&'static mut` reference, never as a copy. A lease returns
-//! its buffer on every path that drops it (a settlement, a dropped future, a closed queue), so a
-//! pool never loses one.
+//! These are the send buffers: parts of a `static` the board declares, so a buffer moves between
+//! the publishers and the runner as a `&'static mut` reference, never as a copy. A lease returns
+//! its buffer on every path that drops it (a written packet, a dropped future), so the pool never
+//! loses one.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -36,15 +36,6 @@ impl<Item: 'static, const N: usize> Pool<Item, N> {
     /// Waits for a free buffer. Cancel-safe: a dropped wait takes nothing.
     pub(crate) async fn take(&'static self) -> Lease<Item, N> {
         Lease::new(self.free.receive().await, self)
-    }
-
-    /// A free buffer, or `None` while every one is held.
-    #[inline(always)]
-    pub(crate) fn try_take(&'static self) -> Option<Lease<Item, N>> {
-        self.free
-            .try_receive()
-            .ok()
-            .map(|item| Lease::new(item, self))
     }
 }
 

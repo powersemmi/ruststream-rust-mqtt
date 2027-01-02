@@ -7,6 +7,7 @@ mod held;
 mod roundtrip;
 mod routing;
 mod session;
+mod shared_packet;
 mod stalls;
 mod told;
 
