@@ -6,8 +6,14 @@ use core::time::Duration;
 use embassy_time::Timer;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, Out};
 use ruststream::testing::embedded::TestApp;
-use ruststream::{Deserialized, OutSlot, Outgoing, Publisher, Serialized, nonzero, subscriber};
+use ruststream::{
+    Deserialized, OutSlot, Outgoing, Publisher, Serialized, Subscriber, nonzero, subscriber,
+};
+use ruststream_rust_mqtt::MqttSubscriber;
 use ruststream_rust_mqtt::prelude::*;
+
+// The subscription delivers batches itself, so the core refuses `Buffered` over it.
+const _: () = assert!(<MqttSubscriber as Subscriber>::DELIVERS_BATCHES);
 
 /// A job as its bytes, borrowed from the delivery.
 #[derive(Deserialized)]
