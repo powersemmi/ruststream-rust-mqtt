@@ -6,7 +6,7 @@
 //! storage that already exists, so none of them allocates.
 
 use alloc::rc::Rc;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -37,6 +37,9 @@ const COMMANDS: usize = 32;
 
 /// How many publishes are staged for the runner at once.
 pub(crate) const STAGED: usize = 8;
+
+/// Why a publish is not sent where a shutdown ends the session.
+pub(crate) const SHUTTING_DOWN: &str = "the broker is shutting down";
 
 /// What a handle asks the runner to do.
 pub(crate) enum Command {
@@ -149,6 +152,18 @@ impl Link {
             .lock(|phase| matches!(*phase.borrow(), Phase::Open))
     }
 
+    /// The answer to a publish that was never written, since the session ended first.
+    pub(crate) fn not_sent(&self, topic: &str) -> MqttError {
+        let reason = match self.phase() {
+            Phase::Closed(Some(error)) => error.to_string(),
+            _ => SHUTTING_DOWN.to_string(),
+        };
+        MqttError::NotSent {
+            topic: topic.to_string(),
+            reason,
+        }
+    }
+
     /// Closes every queue and answers every waiting handle: the session is over.
     pub(crate) fn close_all(&self, error: Option<&MqttError>) {
         let queues = self
@@ -158,9 +173,13 @@ impl Link {
             queue.close(error.cloned());
         }
         for slot in &self.slots {
-            // A publish the runner answered keeps its answer, which says what became of it.
+            // The runner answers every publish it takes before the session ends, and that answer
+            // stays. A slot without one holds a publish the runner never took.
             if !slot.done.signaled() {
-                slot.done.signal(Err(MqttError::NotConnected));
+                let refused = slot
+                    .staged
+                    .lock(|staged| self.not_sent(&staged.borrow().topic));
+                slot.done.signal(Err(refused));
             }
         }
     }

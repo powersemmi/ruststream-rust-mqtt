@@ -14,12 +14,11 @@ use std::thread;
 
 use embedded_io_adapters::tokio_1::FromTokio;
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write as AsyncWrite};
+use futures::future::join_all;
 use futures::{join, poll};
 use ruststream::runtime::Control;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, PublishError, PublishExt};
-use ruststream::{
-    Broker, ConnectedBroker, Deserialized, IncomingMessage, SubscriptionSource, subscriber,
-};
+use ruststream::{ConnectedBroker, Deserialized, IncomingMessage, SubscriptionSource, subscriber};
 use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttError, MqttPublish, MqttPublisher, MqttTopic,
     Network, Qos,
@@ -29,8 +28,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::support::{
-    Frame, WAIT, connack, connect, delivery, live_broker, live_broker_with, next, open,
-    publisher_of, read_packet, scripted, unique_client_id,
+    Frame, TokioNetwork, WAIT, connack, connect, delivery, live_broker, live_broker_with, next,
+    open, publisher_of, read_packet, scripted, unique_client_id,
 };
 
 const PINGREQ: u8 = 0xC0;
@@ -360,6 +359,97 @@ async fn a_delivery_set_aside_moves_while_a_publish_is_held() {
     second.expect("room comes");
 }
 
+/// A `NotSent` answer to a publish to "t".
+fn not_sent(reason: impl Into<String>) -> MqttError {
+    MqttError::NotSent {
+        topic: "t".into(),
+        reason: reason.into(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publishes_queued_behind_a_held_one_are_not_sent_when_the_connection_is_lost() {
+    let (release, released) = channel::<()>();
+    let url = scripted(move |stream| {
+        greet(stream, 60, 1)?;
+        next_publish(stream)?;
+        let _ = released.recv_timeout(WAIT);
+        Ok(())
+    });
+    let (broker, runner) =
+        MqttBroker::new(MqttConfig::new(url).client_id(unique_client_id("queued")));
+    // The runner is polled by this task alone, so the order of the publishes is the test's.
+    let test = async {
+        let connected = connect(broker).await;
+        let publisher = publisher_of(&connected, MqttPublish::default()).await;
+        send(&publisher, b"first").await.expect("there is room");
+        // One is held, and the rest fill every slot and leave one publish waiting for a slot.
+        let mut queued: Vec<_> = (0..9)
+            .map(|_| Box::pin(send(&publisher, b"queued")))
+            .collect();
+        for publish in &mut queued {
+            assert!(poll!(publish.as_mut()).is_pending(), "no PUBACK");
+        }
+        release.send(()).expect("the server is there");
+        let answers = join_all(queued).await;
+        let Err(MqttError::NotSent { reason, .. }) = &answers[0] else {
+            panic!("the held publish: {:?}", answers[0]);
+        };
+        assert!(reason.contains("connection lost"), "{reason}");
+        assert_eq!(answers, vec![Err(not_sent(reason.clone())); 9]);
+        assert_eq!(
+            send(&publisher, b"late").await,
+            Err(MqttError::NotConnected)
+        );
+    };
+    tokio::select! {
+        _ = runner.run(TokioNetwork) => {}
+        () = test => {}
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publishes_queued_behind_a_held_one_are_not_sent_at_a_shutdown() {
+    let url = scripted(|stream| {
+        greet(stream, 0, 1)?;
+        next_publish(stream)?;
+        drain(stream);
+        Ok(())
+    });
+    let (broker, runner) = MqttBroker::new(
+        MqttConfig::new(url)
+            .client_id(unique_client_id("stopped"))
+            .keep_alive(Duration::ZERO),
+    );
+    let test = async {
+        let connected = connect(broker).await;
+        let publisher = publisher_of(&connected, MqttPublish::default()).await;
+        send(&publisher, b"first").await.expect("there is room");
+        let mut held = pin!(send(&publisher, b"held"));
+        let mut before = pin!(send(&publisher, b"before"));
+        assert!(poll!(held.as_mut()).is_pending());
+        assert!(poll!(before.as_mut()).is_pending());
+        let mut closed = pin!(connected.shutdown());
+        assert!(poll!(closed.as_mut()).is_pending());
+        // Queued behind the shutdown, so the runner never reads it.
+        let mut behind = pin!(send(&publisher, b"behind"));
+        assert!(poll!(behind.as_mut()).is_pending());
+        let (closed, held, before, behind) = join!(closed, held, before, behind);
+        closed.expect("the session ends cleanly");
+        for answer in [held, before, behind] {
+            assert_eq!(answer, Err(not_sent("the broker is shutting down")));
+        }
+        assert_eq!(
+            send(&publisher, b"late").await,
+            Err(MqttError::NotConnected)
+        );
+    };
+    tokio::select! {
+        _ = runner.run(TokioNetwork) => {}
+        () = test => {}
+    }
+}
+
 /// A network whose writes fail once `broken` is set.
 struct Breaking {
     broken: Arc<AtomicBool>,
@@ -409,7 +499,7 @@ impl Network for Breaking {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_publish_whose_write_fails_has_an_unknown_outcome() {
     let url = scripted(|stream| {
         greet(stream, 60, 8)?;
@@ -422,26 +512,30 @@ async fn a_publish_whose_write_fails_has_an_unknown_outcome() {
     let network = Breaking {
         broken: Arc::clone(&failing),
     };
-    thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the runner's runtime builds")
-            .block_on(runner.run(network))
-    });
-    let connected = timeout(WAIT, broker.connect())
-        .await
-        .expect("the broker connects in time")
-        .expect("the broker connects");
-    let publisher = publisher_of(&connected, MqttPublish::default()).await;
-    failing.store(true, Ordering::Relaxed);
-    let error = send(&publisher, b"lost")
-        .await
-        .expect_err("the write fails");
-    assert!(
-        matches!(&error, MqttError::Connection(reason) if reason.contains("unknown")),
-        "{error}"
-    );
+    let test = async {
+        let connected = connect(broker).await;
+        let publisher = publisher_of(&connected, MqttPublish::default()).await;
+        failing.store(true, Ordering::Relaxed);
+        let mut lost = pin!(send(&publisher, b"lost"));
+        let mut behind = pin!(send(&publisher, b"behind"));
+        assert!(poll!(lost.as_mut()).is_pending());
+        assert!(poll!(behind.as_mut()).is_pending());
+        let (lost, behind) = join!(lost, behind);
+        let error = lost.expect_err("the write fails");
+        assert!(
+            matches!(&error, MqttError::Connection(reason) if reason.contains("unknown")),
+            "{error}"
+        );
+        let error = behind.expect_err("the connection is gone");
+        assert!(
+            matches!(&error, MqttError::NotSent { reason, .. } if reason.contains("connection")),
+            "{error}"
+        );
+    };
+    tokio::select! {
+        _ = runner.run(network) => {}
+        () = test => {}
+    }
 }
 
 #[derive(Deserialized)]

@@ -65,8 +65,9 @@ pub enum MqttError {
         waited: Duration,
     },
 
-    /// The session ended while a publish waited for room under the server's receive maximum: the
-    /// message was never written, and publishing it again makes no duplicate.
+    /// The session ended before a publish was written: it waited for room under the server's
+    /// receive maximum, or for its turn behind a publish that did. Publishing it again makes no
+    /// duplicate.
     #[error("mqtt publish to {topic:?} not sent: {reason}")]
     NotSent {
         /// The topic the message targeted.

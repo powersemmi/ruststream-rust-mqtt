@@ -50,7 +50,7 @@ use self::delivery::{Parked, deliver, poll_room, unpark};
 use self::publish::{HeldPublish, try_publish};
 use crate::drops::Drops;
 use crate::heap::error::MqttError;
-use crate::heap::link::{Command, Link, Phase, Shared, SubscribeRequest};
+use crate::heap::link::{Command, Link, Phase, SHUTTING_DOWN, Shared, SubscribeRequest};
 use crate::network::Network;
 use crate::qos::Qos;
 
@@ -459,7 +459,7 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
             Either4::First(Due::Stop) => {
                 state.stopping = true;
                 if let Some(publish) = state.waiting.take() {
-                    publish.refuse(link, "the broker is shutting down".to_string());
+                    publish.refuse(link, SHUTTING_DOWN.to_string());
                 }
                 unacknowledged.set(None);
                 state.end_wait();
