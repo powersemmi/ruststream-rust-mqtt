@@ -1,10 +1,10 @@
-//! The count of the `QoS` 0 deliveries a runner drops while it waits for an answer of the server.
+//! The count of the `QoS` 0 deliveries a runner drops for want of room.
 
 use ruststream::diagnostics::warn;
 
 /// The `QoS` 0 deliveries dropped since the session began. The first is reported at once by the
-/// runner, which knows what dropped it; the sum when a wait ends, after the first time only once
-/// it has doubled, and when the session ends.
+/// runner, which knows what dropped it; the sum again only once it has doubled, and when the
+/// session ends.
 pub(crate) struct Drops {
     total: usize,
     reported: usize,
@@ -59,7 +59,7 @@ impl Drops {
             warn!(
                 target: "ruststream::rust_mqtt",
                 dropped,
-                "the MQTT runner has dropped QoS 0 deliveries while it waited for the server, since the session began"
+                "the MQTT runner has dropped QoS 0 deliveries since the session began"
             );
         }
     }

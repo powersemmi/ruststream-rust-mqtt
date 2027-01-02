@@ -185,7 +185,6 @@ const CLOSED: Rule = Rule {
     keep_reading: true,
     drop_q0: true,
     evict_q0: true,
-    park_behind: false,
     handler_q0: Some(1),
     buffer_q0: None,
     reserve_id: false,

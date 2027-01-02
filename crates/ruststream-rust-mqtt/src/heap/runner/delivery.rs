@@ -1,10 +1,8 @@
-//! Placing deliveries: routing a PUBLISH to the queues it was sent for, and what happens to one
-//! whose queue has no room.
+//! Placing deliveries: routing a PUBLISH to the queues it was sent for, and dropping a `QoS` 0
+//! one whose queue has no room.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use core::task::{Context, Poll};
 
 use embedded_io_async::{Read, Write};
 use rust_mqtt::client::event::Publish;
@@ -23,84 +21,20 @@ use crate::heap::message::{Acker, Body, MqttMessage};
 use crate::heap::queue::Queue;
 use crate::qos::Qos;
 
-/// A delivery whose queue had no room for it.
-pub(super) struct Parked {
-    message: MqttMessage,
-    queue: Shared<Queue>,
-    fan: Option<Fan>,
-}
-
-/// The part a set-aside delivery has in one that went to several subscriptions and is to be
-/// acknowledged: a copy, or the first one, which keeps the packet's own buffers. Both carry its
-/// number.
-#[derive(Clone, Copy)]
-enum Fan {
-    Copy(u32),
-    Owner(u32),
-}
-
 /// Counts a delivery dropped because `queue` is full, and says so at the first of the session.
 fn dropped(drops: &mut Drops, queue: &Queue) {
-    if drops.count() {
+    let first = drops.count();
+    let due = drops.due();
+    if first {
+        // This line stands for the sum of one.
         warn!(
             target: "ruststream::rust_mqtt",
             filter = %queue.filter(),
             size = queue.capacity(),
-            "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped; `.buffer(..)` of the subscription sets how many it holds"
+            "an MQTT subscription is full: QoS 0 deliveries are dropped; `.buffer(..)` of the subscription sets how many it holds"
         );
-    }
-}
-
-/// Ready once the queue of a delivery that may move has room.
-pub(super) fn poll_room(parked: &[Parked], cx: &Context<'_>) -> Poll<()> {
-    for (at, entry) in parked.iter().enumerate() {
-        if may_move(parked, at) && entry.queue.poll_room(cx).is_ready() {
-            return Poll::Ready(());
-        }
-    }
-    Poll::Pending
-}
-
-/// Whether the delivery set aside at `at` may move: none older of its subscription is still
-/// aside, and none of the copies made of it. A delivery reaching its handler before its copies
-/// have their places would free the server to send another, and the copies would have no bound.
-fn may_move(parked: &[Parked], at: usize) -> bool {
-    let (ahead, rest) = parked.split_at(at);
-    let entry = &rest[0];
-    !ahead.iter().any(|older| {
-        Shared::ptr_eq(&older.queue, &entry.queue)
-            || matches!(
-                (older.fan, entry.fan),
-                (Some(Fan::Copy(copied)), Some(Fan::Owner(owned))) if copied == owned
-            )
-    })
-}
-
-/// Moves every set-aside delivery that may move into its queue while the queue has room.
-pub(super) fn unpark(parked: &mut Vec<Parked>) {
-    let mut at = 0;
-    while at < parked.len() {
-        if !may_move(parked, at) {
-            at += 1;
-            continue;
-        }
-        let Parked {
-            message,
-            queue,
-            fan,
-        } = parked.remove(at);
-        // A refused delivery stays, and keeps the ones behind it in their places.
-        if let Err(message) = queue.push(message) {
-            parked.insert(
-                at,
-                Parked {
-                    message,
-                    queue,
-                    fan,
-                },
-            );
-            at += 1;
-        }
+    } else {
+        Drops::report(due);
     }
 }
 
@@ -186,11 +120,6 @@ pub(super) async fn deliver<Stream: Read + Write>(
         return Ok(());
     };
     state.expect_parts(packet, targets.len());
-    let parked = state.parked.len();
-    let fan = packet.filter(|_| !others.is_empty()).map(|_| {
-        state.fans = state.fans.wrapping_add(1);
-        state.fans
-    });
     for queue in others {
         let copy = MqttMessage::new(
             Body::Wire {
@@ -205,7 +134,7 @@ pub(super) async fn deliver<Stream: Read + Write>(
             qos,
             acker(link, packet),
         );
-        place(state, queue, copy, fan.map(Fan::Copy));
+        place(state, queue, copy);
     }
     let delivery = MqttMessage::new(
         Body::Wire {
@@ -216,60 +145,16 @@ pub(super) async fn deliver<Stream: Read + Write>(
         qos,
         acker(link, packet),
     );
-    place_owner(state, owner, delivery, fan, parked);
+    place(state, owner, delivery);
     Ok(())
 }
 
-/// Places the delivery that keeps the packet's own buffers, after its copies: `before` is how many
-/// deliveries were set aside when the first copy was placed, `fan` the number the copies carry.
+/// Pushes a delivery into its queue, or drops a `QoS` 0 one the queue has no room for.
 #[inline]
-fn place_owner(
-    state: &mut State<'_>,
-    queue: &Shared<Queue>,
-    delivery: MqttMessage,
-    fan: Option<u32>,
-    before: usize,
-) {
-    // The copies are in their places before the delivery that holds the server back is in its own.
-    match fan {
-        Some(fan) if state.parked.len() > before => {
-            state.held_back = true;
-            state.parked.push(Parked {
-                message: delivery,
-                queue: Shared::clone(queue),
-                fan: Some(Fan::Owner(fan)),
-            });
-        }
-        _ => place(state, queue, delivery, None),
-    }
-}
-
-/// Pushes a delivery into its queue. One that does not fit, or would pass an older one set
-/// aside, is set aside too; a `QoS` 0 one is dropped instead while an answer is awaited.
-#[inline]
-fn place(state: &mut State<'_>, queue: &Shared<Queue>, message: MqttMessage, fan: Option<Fan>) {
-    let behind = state
-        .parked
-        .iter()
-        .any(|older| Shared::ptr_eq(&older.queue, queue));
-    // No `Option` in between: the delivery is moved as few times as the queue allows.
-    let message = if behind {
-        message
-    } else {
-        match queue.push(message) {
-            Ok(()) => return,
-            Err(refused) => refused,
-        }
-    };
-    state.held_back = true;
-    if message.qos() == Qos::AtMostOnce && state.awaited() {
+fn place(state: &mut State<'_>, queue: &Queue, message: MqttMessage) {
+    if queue.push(message).is_err() {
+        state.full = true;
         dropped(&mut state.drops, queue);
-    } else {
-        state.parked.push(Parked {
-            message,
-            queue: Shared::clone(queue),
-            fan,
-        });
     }
 }
 
@@ -311,28 +196,21 @@ fn headers_of(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use ruststream::IncomingMessage;
 
-    use super::super::publish::HeldPublish;
     use super::*;
-    use crate::heap::config::MqttConfig;
 
     fn state() -> State<'static> {
         State {
             pending: Vec::new(),
-            parked: Vec::new(),
             waiting: None,
             drops: Drops::new(),
             stopping: false,
-            held_back: false,
-            fans: 0,
+            full: false,
             split: Vec::new(),
         }
-    }
-
-    /// A queue with room for one delivery.
-    fn queue(filter: &str) -> Shared<Queue> {
-        Shared::new(Queue::new(filter, 1))
     }
 
     fn delivery(payload: &'static str, qos: Qos) -> MqttMessage {
@@ -355,73 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_delivery_does_not_pass_one_set_aside() {
-        let (mut state, queue) = (state(), queue("a"));
-        place(&mut state, &queue, delivery("1", Qos::AtLeastOnce), None);
-        place(&mut state, &queue, delivery("2", Qos::AtLeastOnce), None);
-        assert_eq!(taken(&queue).as_deref(), Some("1"));
-        // The queue has room, and the second delivery has not moved into it yet.
-        place(&mut state, &queue, delivery("3", Qos::AtLeastOnce), None);
-        unpark(&mut state.parked);
-        assert_eq!(taken(&queue).as_deref(), Some("2"));
-        unpark(&mut state.parked);
-        assert_eq!(taken(&queue).as_deref(), Some("3"));
-    }
-
-    #[test]
-    fn a_full_queue_does_not_hold_back_another() {
-        let mut state = state();
-        let (full, freed) = (queue("full"), queue("freed"));
-        for queue in [&full, &freed] {
-            place(&mut state, queue, delivery("1", Qos::AtLeastOnce), None);
-            place(&mut state, queue, delivery("2", Qos::AtLeastOnce), None);
+    fn a_full_queue_takes_qos_1_and_drops_the_qos_0_that_arrives() {
+        let (mut state, queue) = (state(), Queue::new("a", 1));
+        place(&mut state, &queue, delivery("1", Qos::AtMostOnce));
+        place(&mut state, &queue, delivery("2", Qos::AtLeastOnce));
+        place(&mut state, &queue, delivery("3", Qos::AtMostOnce));
+        place(&mut state, &queue, delivery("4", Qos::ExactlyOnce));
+        assert_eq!(state.drops.total(), 1);
+        for expected in ["1", "2", "4"] {
+            assert_eq!(taken(&queue).as_deref(), Some(expected));
         }
-        assert_eq!(taken(&freed).as_deref(), Some("1"));
-        unpark(&mut state.parked);
-        assert_eq!(taken(&freed).as_deref(), Some("2"));
-        assert_eq!(state.parked.len(), 1);
-    }
-
-    #[test]
-    fn the_owner_of_an_acknowledgement_moves_after_its_copies() {
-        let mut state = state();
-        let (owner, copied) = (queue("owner"), queue("copied"));
-        place(
-            &mut state,
-            &copied,
-            delivery("older", Qos::AtLeastOnce),
-            None,
-        );
-        place(
-            &mut state,
-            &copied,
-            delivery("copy", Qos::AtLeastOnce),
-            Some(Fan::Copy(1)),
-        );
-        place_owner(
-            &mut state,
-            &owner,
-            delivery("owner", Qos::AtLeastOnce),
-            Some(1),
-            0,
-        );
-        unpark(&mut state.parked);
-        assert_eq!(taken(&owner), None);
-        assert_eq!(taken(&copied).as_deref(), Some("older"));
-        unpark(&mut state.parked);
-        assert_eq!(taken(&copied).as_deref(), Some("copy"));
-        assert_eq!(taken(&owner).as_deref(), Some("owner"));
-    }
-
-    #[test]
-    fn a_qos_0_delivery_is_dropped_only_while_an_answer_is_awaited() {
-        let (mut state, queue) = (state(), queue("a"));
-        place(&mut state, &queue, delivery("1", Qos::AtMostOnce), None);
-        place(&mut state, &queue, delivery("2", Qos::AtMostOnce), None);
-        assert_eq!((state.parked.len(), state.drops.total()), (1, 0));
-        let link = Link::new(MqttConfig::new("mqtt://127.0.0.1:1"));
-        state.waiting = Some(HeldPublish::take(&link, 0));
-        place(&mut state, &queue, delivery("3", Qos::AtMostOnce), None);
-        assert_eq!((state.parked.len(), state.drops.total()), (1, 1));
+        assert_eq!(taken(&queue), None);
     }
 }

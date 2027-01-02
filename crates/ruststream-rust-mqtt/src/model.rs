@@ -7,8 +7,8 @@
 //! read, or can the session still end? The server is never counted on to send anything more, and
 //! it may drop an answer ([`Config::lost`]): then only the runner's deadline ([`Config::deadline`])
 //! ends the wait, and everyone who waited is answered. It also checks that no `QoS` 1
-//! delivery is dropped, that a subscription's deliveries reach its handlers in order, and how many
-//! deliveries are set aside.
+//! delivery is dropped, and that a subscription's deliveries reach its handlers in order. A runner
+//! checks bounds of its own in [`Runner::steps`].
 //!
 //! Left out: a write that blocks, the command channel and the send buffers (the runner always
 //! drains them), `QoS` 2 (a PUBREC and a PUBCOMP stand in the same place as a PUBACK), keyed
@@ -78,11 +78,9 @@ pub(crate) struct State {
     pub(crate) has: bool,
     /// Device variant: a packet being copied for a second subscription.
     pub(crate) copying: Option<Msg>,
-    /// Heap variant: deliveries set aside.
-    pub(crate) parked: Vec<Msg>,
     /// Heap variant: the subscription of each acknowledgement queued behind a publish the runner
     /// is still sending.
-    unacked: Vec<u8>,
+    pub(crate) unacked: Vec<u8>,
     /// Acknowledgements the server counts again by subscription: the ones it resends after a
     /// lost connection, before anything new.
     redeliver: Vec<u8>,
@@ -105,8 +103,6 @@ pub(crate) struct Rule {
     pub(crate) drop_q0: bool,
     /// A queued `QoS` 0 delivery is dropped to make room for a `QoS` 1 one.
     pub(crate) evict_q0: bool,
-    /// A delivery goes behind the ones of its subscription already set aside.
-    pub(crate) park_behind: bool,
     /// How many `QoS` 0 deliveries the handlers may hold at once.
     pub(crate) handler_q0: Option<u8>,
     /// How many buffers `QoS` 0 deliveries may take at all, queued or held.
@@ -140,8 +136,6 @@ pub(crate) struct Config {
     pub(crate) resumed: bool,
     /// The first subscription's packets reach the second one too.
     pub(crate) fan: bool,
-    /// How many deliveries may be set aside before the walk calls it unbounded.
-    pub(crate) parked_bound: u8,
     /// The answers the server may drop: [`SUB_ACK`], [`PUB_ACK`].
     pub(crate) lost: u8,
     /// An awaited answer may be overdue, which ends the session.
@@ -164,7 +158,6 @@ impl Config {
         embassy: true,
         resumed: false,
         fan: false,
-        parked_bound: 8,
         lost: 0,
         deadline: false,
         drops: 0,
@@ -172,7 +165,6 @@ impl Config {
             keep_reading: false,
             drop_q0: false,
             evict_q0: false,
-            park_behind: false,
             handler_q0: None,
             buffer_q0: None,
             reserve_id: false,
@@ -202,8 +194,6 @@ pub(crate) enum Step {
     },
     Copy,
     Drop(Msg),
-    /// Heap variant: the runner moves what it had set aside and now has room for.
-    Unpark,
     /// The server's queue to the client was full: an answer never comes.
     LoseAnswer,
     /// The awaited answer is overdue: the session ends.
@@ -217,6 +207,11 @@ pub(crate) trait Runner {
     const HEAP: bool;
 
     fn may_read(config: &Config, state: &State) -> bool;
+
+    /// The `QoS` 1 deliveries the server counts against its receive maximum.
+    fn in_flight(state: &State) -> u8 {
+        state.in_flight()
+    }
 
     /// A PUBLISH came off the wire.
     fn read(config: &Config, state: &mut State, msg: Msg);
@@ -288,7 +283,7 @@ impl State {
     }
 
     /// The `QoS` 1 deliveries the server still counts against its receive maximum.
-    fn in_flight(&self) -> u8 {
+    pub(crate) fn in_flight(&self) -> u8 {
         let msgs = self
             .wire
             .iter()
@@ -300,7 +295,6 @@ impl State {
             .chain(&self.held)
             .chain(&self.rx)
             .chain(&self.copying)
-            .chain(&self.parked)
             .filter(|msg| msg.q1 && msg.owner)
             .count();
         let handled = self
@@ -329,8 +323,7 @@ impl State {
             .flatten()
             .chain(&self.held)
             .chain(&self.rx)
-            .chain(&self.copying)
-            .chain(&self.parked);
+            .chain(&self.copying);
         let unsettled = wire
             .chain(client)
             .filter(|msg| msg.q1 && msg.owner)
@@ -357,7 +350,6 @@ impl State {
             .chain(&self.held)
             .chain(&self.rx)
             .chain(&self.copying)
-            .chain(&self.parked)
             .filter(move |msg| msg.sub == sub)
     }
 
@@ -375,7 +367,6 @@ impl State {
                 .chain(&mut self.held)
                 .chain(&mut self.rx)
                 .chain(&mut self.copying)
-                .chain(&mut self.parked)
                 .filter(|msg| msg.sub == sub)
                 .collect();
             let mut seqs: Vec<u8> = all.iter().map(|msg| msg.seq).collect();
@@ -448,7 +439,7 @@ fn world<R: Runner>(
             continue;
         }
         for q1 in [false, true] {
-            if (resend && !q1) || (!resend && q1 && state.in_flight() >= config.rmax) {
+            if (resend && !q1) || (!resend && q1 && R::in_flight(state) >= config.rmax) {
                 continue;
             }
             let fan = config.fan && sub == 0 && (persistent || state.asked(1));
@@ -657,8 +648,6 @@ fn handlers<R: Runner>(
 
 pub(crate) struct Walk {
     pub(crate) states: usize,
-    /// The most deliveries set aside at once.
-    pub(crate) parked: usize,
 }
 
 pub(crate) struct Broken {
@@ -686,7 +675,6 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
     // For each answer, the states that can read it, and the steps that lead back from a state.
     let mut reads: Vec<u8> = vec![0];
     let mut back: Vec<Vec<u32>> = vec![Vec::new()];
-    let mut most_parked = 0;
 
     let trace = |parents: &[(u32, Step)], mut at: u32| {
         let mut trace = Vec::new();
@@ -741,18 +729,11 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
             } else {
                 let to = u32::try_from(states.len()).expect("the walk fits in a u32");
                 assert!(to < 6_000_000, "the walk outgrew its limit: {config:?}");
-                most_parked = most_parked.max(next.parked.len());
                 seen.insert(next.clone(), to);
                 states.push(next);
                 parents.push((from, step));
                 reads.push(0);
                 back.push(Vec::new());
-                if states[to as usize].parked.len() > usize::from(config.parked_bound) {
-                    return Err(Broken {
-                        why: format!("more than {} deliveries set aside", config.parked_bound),
-                        trace: trace(&parents, to),
-                    });
-                }
                 to
             };
             // A step of the server is never counted on to reach an answer.
@@ -790,7 +771,6 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
         }),
         None => Ok(Walk {
             states: states.len(),
-            parked: most_parked,
         }),
     }
 }

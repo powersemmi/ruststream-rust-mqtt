@@ -243,11 +243,17 @@ fn window_server(total: u16) -> (String, UnboundedReceiver<u16>, UnboundedReceiv
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_subscription_holds_the_server_within_the_receive_maximum() {
+    held_within_the_receive_maximum(128).await;
+    // Every delivery past the fourth enters over the queue.
+    held_within_the_receive_maximum(4).await;
+}
+
+async fn held_within_the_receive_maximum(buffer: usize) {
     const TOTAL: u16 = 100;
     let (url, mut acknowledgements, mut stalled) = window_server(TOTAL);
     let connected = connect(live_broker(&url)).await;
-    let mut quick = open_with_buffer(&connected, "jobs", 128).await;
-    let mut slow = open_with_buffer(&connected, "jobs/#", 128).await;
+    let mut quick = open_with_buffer(&connected, "jobs", buffer).await;
+    let mut slow = open_with_buffer(&connected, "jobs/#", buffer).await;
 
     // The quick one takes whatever arrives, and the slow one nothing.
     let mut taken = 0;

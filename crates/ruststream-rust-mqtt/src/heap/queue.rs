@@ -12,6 +12,7 @@ use embassy_sync::waitqueue::WakerRegistration;
 use crate::heap::error::MqttError;
 use crate::heap::link::RawLock;
 use crate::heap::message::MqttMessage;
+use crate::qos::Qos;
 
 /// The deliveries of one subscription, waiting for its stream.
 pub(crate) struct Queue {
@@ -24,7 +25,6 @@ pub(crate) struct Queue {
 struct State {
     items: VecDeque<MqttMessage>,
     reader: WakerRegistration,
-    writer: WakerRegistration,
     /// Where the queue is: open, or closed with the error its stream still has to report.
     closed: Closed,
 }
@@ -44,8 +44,8 @@ impl Closed {
 }
 
 impl Queue {
-    /// A queue of the subscription on `filter` that holds `capacity` deliveries. The storage is
-    /// taken here, once.
+    /// A queue of the subscription on `filter` with room for `capacity` deliveries. The storage is
+    /// taken here.
     pub(crate) fn new(filter: &str, capacity: usize) -> Self {
         Self {
             filter: filter.into(),
@@ -53,7 +53,6 @@ impl Queue {
             state: Mutex::new(RefCell::new(State {
                 items: VecDeque::with_capacity(capacity),
                 reader: WakerRegistration::new(),
-                writer: WakerRegistration::new(),
                 closed: Closed::Open,
             })),
         }
@@ -69,14 +68,16 @@ impl Queue {
         self.capacity
     }
 
-    /// Adds a delivery, or hands it back when the queue is full. A closed queue drops it.
+    /// Adds a delivery. A `QoS` 0 one that finds `capacity` deliveries waiting is handed back;
+    /// one the server waits to hear about enters over them, and the server's receive maximum
+    /// bounds how many do. A closed queue drops it.
     pub(crate) fn push(&self, message: MqttMessage) -> Result<(), MqttMessage> {
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
             if !state.closed.is_open() {
                 return Ok(());
             }
-            if state.items.len() >= self.capacity {
+            if state.items.len() >= self.capacity && message.qos() == Qos::AtMostOnce {
                 return Err(message);
             }
             state.items.push_back(message);
@@ -85,24 +86,14 @@ impl Queue {
         })
     }
 
-    /// Adds a delivery that waited for the subscription. The server's receive maximum bounds
-    /// these, so they may stand past the capacity.
+    /// Adds a delivery however many wait: one held for a subscription that now opens, and any
+    /// of the in-process transport, which drops none.
     pub(crate) fn push_held(&self, message: MqttMessage) {
-        self.state
-            .lock(|state| state.borrow_mut().items.push_back(message));
-    }
-
-    /// Ready once the queue has room for one more delivery, or once it closed.
-    pub(crate) fn poll_room(&self, cx: &Context<'_>) -> Poll<()> {
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
-            if !state.closed.is_open() || state.items.len() < self.capacity {
-                Poll::Ready(())
-            } else {
-                state.writer.register(cx.waker());
-                Poll::Pending
-            }
-        })
+            state.items.push_back(message);
+            state.reader.wake();
+        });
     }
 
     /// The next delivery; `None` once the queue closed and drained.
@@ -113,7 +104,6 @@ impl Queue {
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
             if let Some(message) = state.items.pop_front() {
-                state.writer.wake();
                 return Poll::Ready(Some(Ok(message)));
             }
             if let Closed::Ended(error) = &mut state.closed {
@@ -126,14 +116,8 @@ impl Queue {
 
     /// The next delivery if one waits.
     pub(crate) fn try_next(&self) -> Option<MqttMessage> {
-        self.state.lock(|state| {
-            let mut state = state.borrow_mut();
-            let next = state.items.pop_front();
-            if next.is_some() {
-                state.writer.wake();
-            }
-            next
-        })
+        self.state
+            .lock(|state| state.borrow_mut().items.pop_front())
     }
 
     /// Whether a poll of the stream would answer now: a delivery waits, or the queue closed and
@@ -153,7 +137,6 @@ impl Queue {
                 state.closed = Closed::Ended(error);
             }
             state.reader.wake();
-            state.writer.wake();
         });
     }
 }

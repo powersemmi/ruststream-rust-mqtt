@@ -10,7 +10,8 @@
 //! filter matches its topic, at the lesser of the two qualities of service; a share group takes
 //! one copy, which its members take in turn. A subscription that is not shared receives the
 //! retained messages its filter matches when it opens. An acknowledgement after the broker shut
-//! down is refused.
+//! down is refused. A delivery enters its queue however many wait: the `QoS` 0 drop is left out,
+//! so a test that publishes faster than its handlers take loses nothing.
 //!
 //! What belongs to the server and is left to the live mode: a persistent session and its
 //! redelivery, the receive-maximum window, the protocol handshakes behind `QoS` 1 and 2, and a
@@ -141,7 +142,9 @@ impl Bus {
                 retained.headers,
                 retained.qos.lesser(qos),
             );
-            Self::hand_over(&queue, message);
+            // The server's `QoS` 0 drop is left out: a test that publishes faster than its handlers
+            // take loses nothing.
+            queue.push_held(message);
         }
         MqttSubscriber::new(queue, Detach::Local(Shared::clone(self), joined.member))
     }
@@ -209,7 +212,9 @@ impl Bus {
         });
         for (queue, qos) in targets {
             let message = self.message(topic.into(), payload.clone(), headers.clone(), qos);
-            Self::hand_over(&queue, message);
+            // The server's `QoS` 0 drop is left out: a test that publishes faster than its handlers
+            // take loses nothing.
+            queue.push_held(message);
         }
     }
 
@@ -224,20 +229,6 @@ impl Bus {
         let acker = (qos != Qos::AtMostOnce).then(|| Acker::Local(Shared::clone(self)));
         MqttMessage::new(Body::Local { topic, payload }, headers, qos, acker)
             .counted(self.coordinator().as_ref().map(InFlight::new))
-    }
-
-    /// Puts a delivery into its subscription's queue.
-    fn hand_over(queue: &Queue, message: MqttMessage) {
-        if let Err(refused) = queue.push(message) {
-            // A server stops sending to a client whose window is full; the test outran the
-            // capacity its handlers drain, which is a test to fix rather than a message to lose.
-            panic!(
-                "the in-process MQTT subscription holds {} deliveries and refused the one to \
-                 {:?}: settle the deliveries before publishing more",
-                queue.capacity(),
-                refused.topic()
-            );
-        }
     }
 }
 
@@ -411,6 +402,32 @@ mod tests {
             );
             assert_eq!(
                 next(&mut at_most).await,
+                Some((b"b".to_vec(), Qos::AtMostOnce))
+            );
+        });
+    }
+
+    #[test]
+    fn a_test_that_publishes_faster_than_its_handler_takes_loses_nothing() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let mut subscriber = MqttTopic::new("q/t")
+                .qos(Qos::AtMostOnce)
+                .buffer(nonzero!(1))
+                .subscribe(&connected)
+                .await
+                .expect("the subscription opens");
+            let once = publisher(&connected, MqttPublish::default()).await;
+
+            send(&once, "q/t", b"a").await;
+            send(&once, "q/t", b"b").await;
+
+            assert_eq!(
+                next(&mut subscriber).await,
+                Some((b"a".to_vec(), Qos::AtMostOnce))
+            );
+            assert_eq!(
+                next(&mut subscriber).await,
                 Some((b"b".to_vec(), Qos::AtMostOnce))
             );
         });

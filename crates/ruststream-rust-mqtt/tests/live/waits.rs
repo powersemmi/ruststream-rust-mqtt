@@ -4,6 +4,7 @@
 //! A subscription opened and not yet read is what every app has while its other subscriptions
 //! open: no handler runs before the last SUBACK.
 
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -43,12 +44,12 @@ async fn drain_to_end(subscriber: &mut MqttSubscriber) -> Vec<u32> {
     }
 }
 
-/// Every delivery the server sends before the second SUBACK has a place in a queue of `.buffer`
-/// deliveries, so none is dropped.
+/// A queue of `.buffer(20)` holds the nineteen deliveries the server sends before the second
+/// SUBACK and the one after it, so none is dropped before the handler takes the first.
 async fn keeps_all_twenty(
     source: impl SubscriptionSource<ConnectedMqttBroker, Subscriber = MqttSubscriber>,
 ) {
-    let url = scripted_server("buffered/a", 20, 0);
+    let url = scripted_server("buffered/a", 19, 0);
     let receiver = connect(live_broker(&url)).await;
     let mut first = timeout(WAIT, source.subscribe(&receiver))
         .await
@@ -57,7 +58,7 @@ async fn keeps_all_twenty(
     let second = open(&receiver, "command", Qos::AtMostOnce).await;
     assert_eq!(
         drain_to_end(&mut first).await,
-        (0..20).collect::<Vec<u32>>()
+        (0..19).collect::<Vec<u32>>()
     );
     drop((first, second));
     receiver.shutdown().await.expect("the receiver ends");
@@ -77,7 +78,7 @@ async fn a_topic_keeps_as_many_deliveries_as_its_buffer() {
 
 /// A second subscription opens although the retained messages of the first are more than its
 /// queue holds. At `QoS` 1 every one of them arrives; at `QoS` 0 the queue's worth does, and how
-/// many more depends on where among them the server answers the second SUBSCRIBE.
+/// many more depends on how they land against the takes of the test.
 async fn starts_with_retained(count: u32, qos: Qos) {
     let Some(url) = stand() else { return };
     let base = topic(&format!("retained-{count}-{qos:?}"));
@@ -94,8 +95,18 @@ async fn starts_with_retained(count: u32, qos: Qos) {
     let second = open(&receiver, &format!("{base}-command"), qos).await;
 
     let publisher = publisher_of(&sender, MqttPublish::default().qos(Qos::AtLeastOnce)).await;
-    publish(&publisher, &format!("{base}/end"), b"end").await;
-    let numbers = drain_to_end(&mut first).await;
+    // An `end` that finds the queue full is dropped like any `QoS` 0 delivery, so it is said
+    // again until one gets in.
+    let end = format!("{base}/end");
+    let numbers = {
+        let mut draining = pin!(drain_to_end(&mut first));
+        loop {
+            publish(&publisher, &end, b"end").await;
+            if let Ok(numbers) = timeout(Duration::from_millis(200), &mut draining).await {
+                break numbers;
+            }
+        }
+    };
     if qos == Qos::AtMostOnce {
         assert!(
             (16..=count as usize).contains(&numbers.len()),
@@ -163,7 +174,7 @@ async fn a_subscription_opens_while_another_is_flooded() {
     sender.shutdown().await.expect("the sender ends");
 }
 
-/// `QoS` 1 deliveries that do not fit are set aside while the SUBACK is read, and reach the
+/// `QoS` 1 deliveries past the queue's places enter it while the SUBACK is read, and reach the
 /// handler whole and in the order they were sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qos_1_deliveries_arrive_in_order_around_a_second_subscription() {
@@ -187,12 +198,12 @@ async fn qos_1_deliveries_arrive_in_order_around_a_second_subscription() {
     sender.shutdown().await.expect("the sender ends");
 }
 
-/// Once the SUBACK is in, a full queue stops the reading again: nothing is dropped, and what the
-/// server sent after it waits behind it.
+/// A full queue stops nothing: what finds no place in it is dropped, and what the server sent
+/// after it arrives while the handler has taken nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_the_wait_a_full_queue_stops_the_reading_again() {
+async fn a_full_queue_drops_qos_0_and_the_reading_goes_on() {
     let Some(url) = stand() else { return };
-    let base = topic("after-the-wait");
+    let base = topic("full");
     let receiver = connect(live_broker(&url)).await;
     let mut first = open(&receiver, &base, Qos::AtMostOnce).await;
     let mut second = open(&receiver, &format!("{base}-marker"), Qos::AtMostOnce).await;
@@ -202,15 +213,13 @@ async fn after_the_wait_a_full_queue_stops_the_reading_again() {
         publish(&publisher, &base, &index.to_be_bytes()).await;
     }
     publish(&publisher, &format!("{base}-marker"), b"marker").await;
-    publish(&publisher, &base, b"end").await;
-    // The claim is that nothing arrives, so the test gives the marker time to.
-    let early = timeout(Duration::from_millis(500), next(&mut second)).await;
-    assert!(early.is_err(), "the runner read past a full queue");
-    assert_eq!(
-        drain_to_end(&mut first).await,
-        (0..40).collect::<Vec<u32>>()
-    );
     assert_eq!(next(&mut second).await.payload(), b"marker");
+    // The first sixteen wait, and nothing of the rest.
+    for index in 0..16u32 {
+        assert_eq!(next(&mut first).await.payload(), index.to_be_bytes());
+    }
+    publish(&publisher, &base, b"end").await;
+    assert_eq!(next(&mut first).await.payload(), b"end");
     drop((first, second));
     receiver.shutdown().await.expect("the receiver ends");
     sender.shutdown().await.expect("the sender ends");

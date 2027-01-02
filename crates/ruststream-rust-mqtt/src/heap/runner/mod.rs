@@ -5,11 +5,10 @@
 //! the broker's handles, and the keep-alive timer. Each of them is a step that completes without
 //! waiting on the others, so a handler's acknowledgement never waits behind a read.
 //!
-//! A full queue of one subscription stops the reading, which holds the server back. While an
-//! answer of the server is awaited (a SUBACK, or the acknowledgement that frees a place for a
-//! publish) the runner reads on: what does not fit is set aside at `QoS` 1 and 2, where the
-//! receive maximum bounds it, and dropped at `QoS` 0. After each of these the runner yields, so
-//! the executor's other tasks run while the socket always has a packet to read.
+//! The connection is always read. A `QoS` 0 delivery that finds its subscription's queue full is
+//! dropped; a `QoS` 1 or 2 one enters it all the same, and the server's receive maximum bounds
+//! them. After a drop the runner yields, so the executor's other tasks run while the socket
+//! always has a packet to read.
 //!
 //! An answer may never come: a server whose queue to the client is full drops it. So each wait
 //! is limited to the keep-alive interval, and past it the session ends. A SUBACK counts from its
@@ -46,7 +45,7 @@ use rust_mqtt::types::{
 };
 use ruststream::diagnostics::warn;
 
-use self::delivery::{Parked, deliver, poll_room, unpark};
+use self::delivery::deliver;
 use self::publish::{HeldPublish, try_publish};
 use crate::drops::Drops;
 use crate::heap::error::MqttError;
@@ -236,9 +235,6 @@ fn session_expiry(expiry: Duration) -> SessionExpiryInterval {
 struct State<'net> {
     /// Subscribes the server has not answered yet.
     pending: Vec<Pending<'net>>,
-    /// Deliveries routed to a full queue, oldest first. Unless an answer is awaited, the runner
-    /// reads nothing more until they are in.
-    parked: Vec<Parked>,
     /// The publish taken from its slot and not answered yet: between two turns of the loop, one
     /// the server's receive maximum holds back.
     waiting: Option<HeldPublish>,
@@ -246,10 +242,8 @@ struct State<'net> {
     drops: Drops,
     /// A shutdown was asked for while a publish was held: none is held from now on.
     stopping: bool,
-    /// The delivery just routed found a full queue.
-    held_back: bool,
-    /// The number of the last delivery that went to several subscriptions.
-    fans: u32,
+    /// The delivery just routed found a full queue and was dropped.
+    full: bool,
     /// The packets that reached several subscriptions and are not acknowledged yet, each with
     /// how many of its parts are still to be settled. The server's receive maximum bounds them;
     /// empty, and without storage, until the first such packet.
@@ -279,8 +273,7 @@ impl State<'_> {
     }
 
     /// What the session waits for besides packets and commands: an overdue SUBACK, the overdue
-    /// acknowledgement a held publish needs, a shutdown behind that publish, or room for a
-    /// delivery set aside.
+    /// acknowledgement a held publish needs, or a shutdown behind that publish.
     fn poll_due<Deadline: Future<Output = ()>>(
         &mut self,
         cx: &mut Context<'_>,
@@ -297,9 +290,6 @@ impl State<'_> {
             && deadline.poll(cx).is_ready()
         {
             return Poll::Ready(Due::Unacknowledged);
-        }
-        if !self.parked.is_empty() && poll_room(&self.parked, cx).is_ready() {
-            return Poll::Ready(Due::Room);
         }
         Poll::Pending
     }
@@ -326,11 +316,6 @@ impl State<'_> {
         }
     }
 
-    /// Whether somebody waits for an answer that only a read can bring.
-    const fn awaited(&self) -> bool {
-        self.waiting.is_some() || !self.pending.is_empty()
-    }
-
     /// A packet that names several subscriptions was sent once for all of them: each receives a
     /// part, and the server gets its acknowledgement once every one of the `parts` is settled.
     fn expect_parts(&mut self, packet: Option<PacketIdentifier>, parts: usize) {
@@ -355,14 +340,6 @@ impl State<'_> {
         }
         last
     }
-
-    /// Closes the count of dropped deliveries once no answer is awaited.
-    fn end_wait(&mut self) {
-        if !self.awaited() {
-            let due = self.drops.due();
-            Drops::report(due);
-        }
-    }
 }
 
 /// The serving loop of an open session, and what it owes when it ends.
@@ -374,12 +351,10 @@ async fn serve<N: Network, Stream: Read + Write>(
     let keep_alive = interval(client.shared_config().keep_alive);
     let mut state = State {
         pending: Vec::with_capacity(SUBSCRIBE_MAXIMUM),
-        parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),
         waiting: None,
         drops: Drops::new(),
         stopping: false,
-        held_back: false,
-        fans: 0,
+        full: false,
         split: Vec::new(),
     };
     let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
@@ -388,7 +363,6 @@ async fn serve<N: Network, Stream: Read + Write>(
         && let Some(publish) = state.waiting.take()
     {
         publish.refuse(link, error.to_string());
-        state.end_wait();
     }
     report_unacknowledged(client);
     state.refuse_pending(ended.as_ref().err());
@@ -425,8 +399,6 @@ enum Due {
     Overdue(usize),
     /// The acknowledgement that frees a place for the held publish is overdue.
     Unacknowledged,
-    /// A delivery set aside has room in its queue.
-    Room,
     /// A shutdown waits behind the held publish.
     Stop,
 }
@@ -448,24 +420,16 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
     let mut unacknowledged = pin!(None);
     let mut packets = 0;
     loop {
-        if !state.parked.is_empty() {
-            unpark(&mut state.parked);
-        }
-        let read = state.parked.is_empty() || state.awaited();
         let others_first = packets == PACKETS_IN_A_ROW;
         if others_first {
             packets = 0;
         }
         let next_header = async {
-            if read {
-                // Not ready on its first poll, so the arms after this one get theirs.
-                if others_first {
-                    yield_now().await;
-                }
-                client.poll_header().await
-            } else {
-                pending().await
+            // Not ready on its first poll, so the arms after this one get theirs.
+            if others_first {
+                yield_now().await;
             }
+            client.poll_header().await
         };
         let serving = state.waiting.is_none();
         let next_command = async {
@@ -484,15 +448,12 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
         )
         .await
         {
-            // The next turn moves what has room now.
-            Either4::First(Due::Room) => continue,
             Either4::First(Due::Stop) => {
                 state.stopping = true;
                 if let Some(publish) = state.waiting.take() {
                     publish.refuse(link, SHUTTING_DOWN.to_string());
                 }
                 unacknowledged.set(None);
-                state.end_wait();
                 continue;
             }
             Either4::First(Due::Overdue(at)) => return Err(state.give_up(at, keep_alive)),
@@ -539,9 +500,6 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
         }
         let held = state.waiting.is_some();
         unacknowledged.set((held && !keep_alive.is_zero()).then(|| N::sleep(keep_alive)));
-        if !serving && !held {
-            state.end_wait();
-        }
     }
 }
 
@@ -569,9 +527,9 @@ async fn on_event<Stream: Read + Write>(
     match event {
         Event::Publish(publish) => {
             deliver(link, client, state, publish).await?;
-            // While an answer is awaited the reading does not stop, and a socket that always has
-            // a packet would keep the executor's other tasks from running.
-            if mem::take(&mut state.held_back) && state.awaited() {
+            // The reading does not stop at a full queue, and a socket that always has a packet
+            // would keep the handler that drains it from running.
+            if mem::take(&mut state.full) {
                 yield_now().await;
             }
         }
@@ -582,8 +540,6 @@ async fn on_event<Stream: Read + Write>(
                 .position(|pending| pending.packet == suback.packet_identifier)
             {
                 let request = state.pending.swap_remove(at).request;
-                // Before the answer, so the total is logged by the time the subscribe returns.
-                state.end_wait();
                 let answer = if suback.reason_code.is_success() {
                     Ok(())
                 } else {

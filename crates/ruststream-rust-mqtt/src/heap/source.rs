@@ -107,10 +107,10 @@ impl MqttFilter {
     /// Sets how many deliveries the subscription holds while its handler has not taken them.
     /// Defaults to 16. The room for them is taken when the subscription opens.
     ///
-    /// A full queue holds back the reading of the connection. While the server's answer is
-    /// awaited, which is the case while the app opens its later subscriptions, the reading goes
-    /// on: a `QoS` 0 delivery that does not fit is then dropped and logged. A subscription that
-    /// receives retained messages at `QoS` 0 needs a place for each of them.
+    /// A `QoS` 0 delivery that finds the queue holding that many is dropped and logged. A `QoS` 1
+    /// or 2 one is never dropped: it enters over the number, and the receive maximum the session
+    /// announces bounds how many do. A subscription that receives retained messages at `QoS` 0
+    /// needs a place for each of them.
     ///
     /// # Examples
     ///

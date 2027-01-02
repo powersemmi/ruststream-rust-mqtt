@@ -238,9 +238,9 @@ async fn more_qos_2_messages_than_a_window_complete_their_handshakes() {
     more_than_a_window_in_a_row(Qos::ExactlyOnce).await;
 }
 
-/// A subscription holds 16 deliveries; the runner stops reading while it is full and loses none.
+/// A subscription holds 16 deliveries, and `QoS` 1 ones enter past that: none is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_subscription_holds_the_runner_back_without_losing_a_message() {
+async fn qos_1_messages_past_a_full_queue_are_all_kept() {
     let Some(url) = stand() else { return };
     let topic = topic("full-queue");
     let receiver = connect(live_broker(&url)).await;

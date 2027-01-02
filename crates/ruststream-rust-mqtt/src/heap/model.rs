@@ -1,8 +1,8 @@
-//! The runner of the heap variant in the [model](crate::model) of a session: a bounded queue per
-//! subscription, deliveries set aside while their queue is full, and a publish the runner sends
-//! itself, reading until the server's receive maximum lets it out. It is `runner/` under the
-//! rule: while an answer is awaited the runner reads, sets `QoS` 1 aside and drops `QoS` 0, and
-//! an answer that never comes ends the session.
+//! The runner of the heap variant in the [model](crate::model) of a session: a queue per
+//! subscription, and a publish the runner sends itself, reading until the server's receive maximum
+//! lets it out. It is `runner/` under the rule: the connection is always read, a `QoS` 0 delivery
+//! that finds its queue full is dropped, a `QoS` 1 one enters over it, a packet for two
+//! subscriptions is acknowledged after both, and an answer that never comes ends the session.
 
 // The cases name first what they change.
 #![allow(clippy::inconsistent_struct_constructor)]
@@ -13,79 +13,73 @@ extern crate std;
 
 use crate::model::{Config, Msg, PUB_ACK, Rule, Runner, SUB_ACK, State, Step, breaks, holds};
 
-/// `AFTER_COPIES`: a `QoS` 1 delivery whose copies were set aside waits for them, so the server
-/// keeps counting it until the copies have their places.
-struct Heap<const AFTER_COPIES: bool = true>;
+/// `COUNTS_COPIES`: the server counts a packet until every part of it is settled.
+struct Heap<const COUNTS_COPIES: bool = true>;
 
-fn place(config: &Config, state: &mut State, msg: Msg, awaited: bool) {
-    let queue = &state.queues[usize::from(msg.sub)];
-    let behind = config.rule.park_behind && state.parked.iter().any(|m| m.sub == msg.sub);
-    if queue.len() < usize::from(config.buffers) && !behind {
-        state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
-    } else if msg.q1 || !(config.rule.drop_q0 && awaited) {
-        state.parked.push(Msg { fan: false, ..msg });
+fn place(config: &Config, state: &mut State, msg: Msg) {
+    let queue = &mut state.queues[usize::from(msg.sub)];
+    if msg.q1 || !config.rule.drop_q0 || queue.len() < usize::from(config.buffers) {
+        queue.push(Msg { fan: false, ..msg });
     }
 }
 
-impl<const AFTER_COPIES: bool> Runner for Heap<AFTER_COPIES> {
+impl<const COUNTS_COPIES: bool> Runner for Heap<COUNTS_COPIES> {
     const HEAP: bool = true;
 
-    fn may_read(config: &Config, state: &State) -> bool {
-        let awaited = state.awaited::<Self>(config) != 0;
-        // A publish the server's receive maximum holds back reads by itself.
-        state.parked.is_empty()
-            || state.handlers.iter().any(|h| h.blocked)
-            || (config.rule.keep_reading && awaited)
+    fn may_read(_: &Config, _: &State) -> bool {
+        true
+    }
+
+    /// A copy is the part of a packet whose other part went to the first subscription. Each
+    /// subscription settles in order here (one worker), so the packets still open are at least
+    /// the larger of the two counts.
+    fn in_flight(state: &State) -> u8 {
+        let mut firsts: usize = state.unacked.iter().map(|&sub| usize::from(sub == 0)).sum();
+        let mut copies = 0;
+        let queued = state.queues.iter().flatten();
+        for msg in queued.filter(|msg| msg.q1) {
+            firsts += usize::from(msg.sub == 0);
+            copies += usize::from(!msg.owner);
+        }
+        for handler in &state.handlers {
+            for &(_, owner) in handler.held.iter().filter(|(q1, _)| *q1) {
+                firsts += usize::from(handler.sub == 0);
+                copies += usize::from(!owner);
+            }
+        }
+        let uncounted = if COUNTS_COPIES {
+            copies.saturating_sub(firsts)
+        } else {
+            0
+        };
+        state.in_flight() + u8::try_from(uncounted).unwrap_or(u8::MAX)
     }
 
     fn read(config: &Config, state: &mut State, msg: Msg) {
-        let awaited = state.awaited::<Self>(config) != 0;
         if !state.joined(msg.sub) {
             if msg.q1 {
                 state.held.push(msg);
             }
             return;
         }
-        // The copies first: they settle nothing.
-        let before = state.parked.len();
         if msg.fan && state.joined(1) {
             let copy = state.copy_for_second(msg);
-            place(config, state, copy, awaited);
+            place(config, state, copy);
         }
-        if AFTER_COPIES && msg.q1 && state.parked.len() > before {
-            // Only the first subscription fans out, so `fan` marks a delivery that waits.
-            state.parked.push(Msg { fan: true, ..msg });
-        } else {
-            place(config, state, msg, awaited);
-        }
+        place(config, state, msg);
     }
 
     fn settle(_: &Config, _: &mut State) {}
 
-    /// Every set-aside delivery moves once its queue has room, unless an older one of its
-    /// subscription or a copy of its own packet is still aside. The runner gets to it in its own
-    /// time: a handler takes from a queue while the runner may be in the middle of a read.
+    /// No further step. A queue holds its places and what the receive maximum lets past them.
     fn steps(
         config: &Config,
         state: &State,
-        out: &mut Vec<(Step, State)>,
+        _: &mut Vec<(Step, State)>,
     ) -> Result<(), &'static str> {
-        let mut next = state.clone();
-        let mut at = 0;
-        while at < next.parked.len() {
-            let msg = next.parked[at];
-            let ahead = &next.parked[..at];
-            let waits = ahead.iter().any(|m| m.sub == msg.sub)
-                || (msg.fan && ahead.iter().any(|m| !m.owner));
-            if waits || next.queues[usize::from(msg.sub)].len() >= usize::from(config.buffers) {
-                at += 1;
-            } else {
-                next.parked.remove(at);
-                next.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
-            }
-        }
-        if next.parked.len() < state.parked.len() {
-            out.push((Step::Unpark, next));
+        let bound = usize::from(config.buffers) + usize::from(config.rmax);
+        if state.queues.iter().any(|queue| queue.len() > bound) {
+            return Err("a queue holds more than its places and the receive maximum");
         }
         Ok(())
     }
@@ -95,7 +89,6 @@ const STATED: Rule = Rule {
     keep_reading: true,
     drop_q0: true,
     evict_q0: false,
-    park_behind: true,
     handler_q0: None,
     buffer_q0: None,
     reserve_id: false,
@@ -107,77 +100,52 @@ const STATED: Rule = Rule {
 const BASE: Config = Config {
     buffers: 1,
     wire: 1,
+    rule: STATED,
     ..Config::TODAY
 };
 
 #[test]
-fn the_rule_holds_and_sets_aside_the_receive_maximum_and_one() {
+fn the_rule_holds_and_a_queue_is_bounded() {
     for (subs, workers, embassy) in [(1, 1, true), (1, 2, true), (2, 1, false)] {
         for rmax in 1..=2 {
-            let config = Config {
+            holds::<Heap>(&Config {
                 subs,
                 workers,
                 embassy,
                 rmax,
-                // One `QoS` 0 delivery may have been set aside before anything was awaited.
-                parked_bound: rmax + 1,
-                rule: STATED,
                 ..BASE
-            };
-            holds::<Heap>(&config);
+            });
         }
     }
 }
 
+/// Without the drop the `QoS` 0 deliveries, which the server sends without limit, pile up.
 #[test]
-fn each_part_of_the_rule_is_needed() {
-    let config = Config {
-        subs: 2,
-        workers: 2,
-        parked_bound: 3,
-        rule: STATED,
-        ..BASE
-    };
-    let without = |rule| Config { rule, ..config };
+fn dropping_qos_0_at_a_full_queue_is_needed() {
     breaks::<Heap>(
-        &without(Rule {
-            keep_reading: false,
-            ..STATED
-        }),
-        "SUBACK",
-    );
-    breaks::<Heap>(
-        &without(Rule {
-            drop_q0: false,
-            ..STATED
-        }),
-        "set aside",
-    );
-    breaks::<Heap>(
-        &without(Rule {
-            park_behind: false,
-            ..STATED
-        }),
-        "overtook",
+        &Config {
+            rule: Rule {
+                drop_q0: false,
+                ..STATED
+            },
+            ..BASE
+        },
+        "more than",
     );
 }
 
-/// A copy settles nothing, so only the delivery that owns the acknowledgement, kept back until
-/// its copies have their places, makes the server's receive maximum bound them.
+/// A server that counted a packet as soon as its first part is settled would go on sending, and
+/// the slower subscription's copies would have no bound.
 #[test]
-fn copies_for_a_second_subscription_are_bounded_by_the_receive_maximum() {
+fn a_packet_counted_until_its_last_part_bounds_the_copies() {
     let config = Config {
         subs: 2,
         fan: true,
         embassy: false,
-        rmax: 2,
-        // The bound of one subscription, once per subscription the packet reaches.
-        parked_bound: 6,
-        rule: STATED,
         ..BASE
     };
     holds::<Heap>(&config);
-    breaks::<Heap<false>>(&config, "set aside");
+    breaks::<Heap<false>>(&config, "more than");
 }
 
 /// A server whose queue to the client is full drops an answer. Nothing but the deadline ends
@@ -190,8 +158,6 @@ fn a_lost_answer_ends_the_session_by_the_deadline() {
         let config = Config {
             lost,
             publishes,
-            parked_bound: 3,
-            rule: STATED,
             ..BASE
         };
         breaks::<Heap>(&config, name);
@@ -212,8 +178,6 @@ fn a_resumed_session_keeps_the_order_of_held_deliveries() {
             subs,
             workers,
             drops: 1,
-            parked_bound: 3,
-            rule: STATED,
             ..BASE
         };
         holds::<Heap>(&config);
@@ -233,8 +197,7 @@ fn a_resumed_session_keeps_the_order_of_held_deliveries() {
 /// Walked with one or two places per queue, receive maximum 1 and 2, one and two packet
 /// identifiers, over (subscriptions, workers) (1, 1), (1, 3), (2, 1) and (2, 2), the last at one
 /// place and receive maximum 1 only; the fanning packet at (2, 1), one place, and not at receive
-/// maximum 2 with two identifiers. 55 configurations end in 161 s under 3 GB on a 12-thread
-/// x86-64.
+/// maximum 2 with two identifiers.
 ///
 /// `cargo test --release --all-features --lib -- --ignored heap::model`
 #[test]
@@ -276,12 +239,6 @@ fn the_rule_holds_over_the_wider_ranges() {
 }
 
 fn walk_one(config: Config) {
-    // The receive maximum and one, once per subscription a packet reaches.
-    let targets = if config.fan { 2 } else { 1 };
-    let config = Config {
-        parked_bound: targets * (config.rmax + 1),
-        ..config
-    };
     let walk = holds::<Heap>(&config);
-    std::println!("{config:?}: {} states, {} aside", walk.states, walk.parked);
+    std::println!("{config:?}: {} states", walk.states);
 }
