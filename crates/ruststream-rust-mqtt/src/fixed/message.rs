@@ -17,16 +17,20 @@ use crate::qos::Qos;
 ///
 /// The handler's settlement is the acknowledgement: `ack` sends the PUBACK of a `QoS` 1 delivery
 /// and the PUBREC of a `QoS` 2 one (the broker completes the handshake when the server releases
-/// it). A `QoS` 0 delivery carries no acknowledgement and answers [`AckError::Unsupported`], and
-/// so does a delivery that reached a second subscription with the same packet, whose first
-/// subscription owns the acknowledgement. MQTT has no negative acknowledgement, so `nack(true)`
+/// it). A `QoS` 0 delivery carries no acknowledgement and answers [`AckError::Unsupported`]. MQTT has no negative acknowledgement, so `nack(true)`
 /// answers [`AckError::Unsupported`] too and leaves the message unacknowledged, for the server to
 /// redeliver when a persistent session resumes; `nack(false)` acknowledges it, which is how a
 /// delivery is dropped.
 ///
+/// A PUBLISH the server sends once for several subscriptions reaches each of them as a delivery
+/// that reads the one buffer. The server gets its acknowledgement once every one of them is
+/// acknowledged or dropped with `nack(false)`. If one is not (`nack(true)`, a retry, a delivery
+/// or a subscription dropped unsettled), none is sent, and a resumed session brings the message
+/// to all of them again, those that had settled it included.
+///
 /// A handler holds a `QoS` 0 delivery against the share
 /// [`MqttState`](crate::MqttState) gives them: with four receive buffers one is handled at a time,
-/// and the next waits until it is dropped.
+/// and the next waits until that one is settled or dropped.
 ///
 /// Headers are the MQTT 5 user properties; the content type, response topic and correlation
 /// data arrive as the `content-type`, `reply-to` and `correlation-id` headers.

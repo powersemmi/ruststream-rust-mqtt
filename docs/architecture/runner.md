@@ -43,9 +43,10 @@ Each of the three is a step that completes without waiting for the others, so th
 The runner takes a receive buffer from the pool, reads one packet into it, exactly as long as the fixed header says, and decodes it as a view over those bytes.
 A PUBLISH goes to the subscription that matches it, and the delivery holds the buffer: its topic and payload are slices of it.
 The buffer returns to the pool when the handler settles the delivery.
-When every receive buffer is held, the runner stops reading the connection until a handler settles one.
-That is the flow control of the device, and the number of buffers is the `MESSAGES` of the [memory](../components/broker/memory.md).
-While an answer of the server is awaited, the runner reads on and drops the `QoS` 0 deliveries that find no buffer.
+The connection is always read.
+A `QoS` 0 delivery that finds no free buffer is dropped, and a `QoS` 1 or 2 one takes the buffer of a queued `QoS` 0 delivery.
+The receive maximum bounds the `QoS` 1 and 2 deliveries, so none of them is dropped.
+The number of buffers is the `MESSAGES` of the [memory](../components/broker/memory.md).
 
 A publish is encoded by the publisher into one of two send buffers and the runner writes it.
 The buffer returns to the pool when the runner has written the packet, and a publisher waits for a free one when both are in use.
@@ -86,11 +87,9 @@ It serves one loop: packets from the server, commands from the handles and the k
 Each of the three is a step that completes without waiting for the others, so the acknowledgement of a handler never waits behind a read.
 
 A subscription has a queue of 16 deliveries, and [`.buffer(..)`](../components/subscriptions/buffer.md) on its descriptor sets another size.
-When a queue is full, the runner stops reading the connection until the handler takes one.
-That is the flow control of the crate.
-
-While an answer of the server is awaited, the runner reads on: a `SUBACK` for a subscription, or a free place under the server's receive maximum for a publish.
-A delivery of QoS 1 or 2 that does not fit its queue then waits aside, in order, and a delivery of QoS 0 is dropped and logged.
+The connection is always read.
+A QoS 0 delivery that finds its queue full is dropped and logged.
+A QoS 1 or 2 delivery enters it all the same, in order, and the receive maximum of 32 that the session announces bounds how many do.
 
 A publish copies its bytes into one of 8 staging slots and sends the runner a command.
 The slot comes back to the pool when the runner has written the packet.

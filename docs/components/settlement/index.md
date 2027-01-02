@@ -17,6 +17,9 @@ A QoS 0 delivery has no acknowledgement packet, so settling it answers [`AckErro
 [`drop`](api:ruststream::runtime::HandlerOutcome::drop) acknowledges the delivery too, because an acknowledgement is the only final answer MQTT has, and the server never sends the message again.
 [`retry`](./nack.md) asks for a negative acknowledgement, which MQTT does not have, and [`retry_after`](./retry-after.md) is the outcome that tries again later.
 
+A PUBLISH the server sends once for several subscriptions is acknowledged once every one of them has acknowledged or dropped its delivery.
+If one has not, the server gets no acknowledgement, and a resumed session brings the message to all of them again.
+
 The acknowledgement goes to the runner, which sends it; a delivery settled after the broker shut down answers `AckError::Broker`, carrying [`MqttError::NotConnected`](api:ruststream_rust_mqtt::MqttError::NotConnected).
 
 ## Example

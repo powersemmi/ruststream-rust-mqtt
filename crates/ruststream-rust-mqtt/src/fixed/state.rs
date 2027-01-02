@@ -1138,7 +1138,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 ///   delivery that finds no free buffer is dropped, a `QoS` 1 or 2 one takes the buffer of a
 ///   queued `QoS` 0 delivery, and the count of the dropped is logged. A packet several
 ///   subscriptions read takes one buffer. At least three, one to read into, one for the server and
-///   one for a handler: fewer does not compile.
+///   one for a handler: fewer does not compile. Twenty retained `QoS` 0 values that arrive while
+///   the handler is busy with the first need 21: one for each and one to read into.
 /// - `PACKET`: the bytes of each receive and send buffer, the largest packet in either direction.
 ///   The session announces it to the server as its maximum packet size, so the server never
 ///   sends a larger one, and a larger publish is refused before it is sent.

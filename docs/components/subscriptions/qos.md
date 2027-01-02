@@ -22,6 +22,7 @@ A subscription names its level with `qos(..)` on [`MqttTopic`](./index.md) or [`
 The server sends each message at the lower of two levels: the one its publisher sent it at and the one the subscription asked for.
 So a QoS 2 subscription receives a QoS 0 publish at QoS 0, and [`MqttMessage::qos`](api:ruststream_rust_mqtt::MqttMessage::qos) tells the level a delivery arrived at.
 A delivery at QoS 1 or 2 is [acknowledged](../settlement/index.md) when the handler settles it.
+A `QoS` 0 delivery that finds no [room](./buffer.md) is dropped, and a `QoS` 1 or 2 one is never dropped.
 The level a publish is sent at is a setting of the [publish policy](../publishing/index.md).
 
 ## Example

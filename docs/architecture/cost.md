@@ -11,7 +11,7 @@ description: "On a device a delivery borrows the receive buffer and a publish en
 A PUBLISH is read from the socket into a receive buffer of the broker's [memory](../components/broker/memory.md), exactly as long as its fixed header says.
 The delivery holds that buffer and borrows its topic and payload from it, so the payload is not copied between the socket and the handler.
 The headers of the packet are parsed into the delivery, and the buffer goes back to the broker when the handler settles the delivery or drops it.
-A packet that reaches several subscriptions is copied once into a receive buffer for each subscription beyond the first.
+A packet that reaches several subscriptions takes one receive buffer, and each of them reads it.
 
 A publish is encoded into one of two send buffers, and the runner writes it.
 The publisher lends the bytes, and `Ok` means the packet went out into the session.
@@ -31,7 +31,8 @@ The publisher lends the bytes, and `Ok` means the packet went out into the sessi
 An acknowledgement is a command in a queue of fixed size.
 It allocates nothing, and the runner sends the packet.
 
-Every queue is fixed at startup: 32 commands, 8 staging slots and 16 deliveries for each subscription.
+There are 32 places for commands and 8 staging slots, fixed at startup.
+A subscription's queue has room for 16 deliveries or for its [`.buffer(..)`](../components/subscriptions/buffer.md), and `QoS` 1 and 2 deliveries go over it up to the receive maximum of 32.
 
 On compio the network adds one copy for each read: `io_uring` reads into a buffer it owns, and the client reads out of it.
 
