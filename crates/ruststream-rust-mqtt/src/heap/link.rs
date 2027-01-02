@@ -102,6 +102,8 @@ pub(crate) struct Link {
     pub(crate) connected: Signal<RawLock, Result<(), MqttError>>,
     /// The runner's answer to a `shutdown`.
     pub(crate) closed: Signal<RawLock, ()>,
+    /// Raised by `shutdown` beside its command: a held publish keeps the commands unread.
+    pub(crate) stopping: Signal<RawLock, ()>,
     pub(crate) commands: Channel<RawLock, Command, COMMANDS>,
     pub(crate) slots: [Slot; STAGED],
     /// The indexes of the slots no publish holds.
@@ -117,6 +119,7 @@ impl Link {
             connect_requested: Signal::new(),
             connected: Signal::new(),
             closed: Signal::new(),
+            stopping: Signal::new(),
             commands: Channel::new(),
             slots: core::array::from_fn(|_| Slot {
                 staged: Mutex::new(RefCell::new(Staged::default())),

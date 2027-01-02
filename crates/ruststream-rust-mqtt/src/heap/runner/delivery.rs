@@ -383,6 +383,7 @@ mod tests {
             parked: Vec::new(),
             waiting: None,
             drops: Drops::default(),
+            stopping: false,
             held_back: false,
             fans: 0,
             held: Vec::new(),

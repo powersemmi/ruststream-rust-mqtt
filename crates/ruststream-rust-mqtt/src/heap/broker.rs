@@ -242,6 +242,7 @@ impl ConnectedBroker for ConnectedMqttBroker {
                 Backend::Wire(link) => {
                     if link.is_open() {
                         link.closed.reset();
+                        link.stopping.signal(());
                         link.commands.send(Command::Shutdown).await;
                         link.closed.wait().await;
                     }

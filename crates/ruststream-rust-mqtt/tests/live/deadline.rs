@@ -3,6 +3,7 @@
 //! second, which is the limit.
 
 use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::time::Duration;
 use std::io::{self, Write};
 use std::net::TcpStream as Socket;
@@ -13,6 +14,7 @@ use std::thread;
 
 use embedded_io_adapters::tokio_1::FromTokio;
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write as AsyncWrite};
+use futures::{join, poll};
 use ruststream::runtime::Control;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, PublishError, PublishExt};
 use ruststream::{
@@ -27,8 +29,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::support::{
-    Frame, WAIT, connack, connect, delivery, live_broker, next, open, publisher_of, read_packet,
-    scripted, unique_client_id,
+    Frame, WAIT, connack, connect, delivery, live_broker, live_broker_with, next, open,
+    publisher_of, read_packet, scripted, unique_client_id,
 };
 
 const PINGREQ: u8 = 0xC0;
@@ -189,6 +191,39 @@ async fn a_held_publish_without_room_is_not_sent() {
     assert_eq!(
         send(&publisher, b"third").await,
         Err(MqttError::NotConnected)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_gets_through_to_a_held_publish() {
+    // No keep-alive, so nothing but the shutdown ends the wait.
+    let url = scripted(|stream| {
+        greet(stream, 0, 1)?;
+        next_publish(stream)?;
+        drain(stream);
+        Ok(())
+    });
+    let connected = connect(live_broker_with(
+        MqttConfig::new(url.trim_start_matches("mqtt://"))
+            .client_id(unique_client_id("shutdown"))
+            .keep_alive(Duration::ZERO),
+    ))
+    .await;
+    let publisher = publisher_of(&connected, MqttPublish::default()).await;
+    send(&publisher, b"first").await.expect("there is room");
+    let mut second = pin!(send(&publisher, b"second"));
+    // One poll stages the publish, so the runner has it before the shutdown.
+    assert!(poll!(second.as_mut()).is_pending(), "no PUBACK");
+    let (closed, second) = join!(timeout(WAIT, connected.shutdown()), second);
+    closed
+        .expect("the shutdown gets through")
+        .expect("the session ends cleanly");
+    assert_eq!(
+        second,
+        Err(MqttError::NotSent {
+            topic: "t".into(),
+            reason: "the broker is shutting down".into(),
+        })
     );
 }
 

@@ -16,7 +16,8 @@ use crate::heap::link::{Link, Shared, Staged};
 use crate::topic::is_mqtt_text;
 
 /// A publish taken from its slot and not yet answered. One the server's receive maximum holds back
-/// waits in the session's state, and no command is served until it is answered.
+/// waits in the session's state, and no command is served until it is answered or a shutdown
+/// refuses it.
 pub(super) struct HeldPublish {
     index: usize,
     /// The slot's buffers, moved out for the send and back with the answer, so they keep their
@@ -39,11 +40,11 @@ impl HeldPublish {
         slot.done.signal(answer);
     }
 
-    /// Answers a publish the session ended under: nothing of it was written.
-    pub(super) fn refuse(self, link: &Link, ended: &MqttError) {
+    /// Answers a publish that will not be sent: nothing of it was written.
+    pub(super) fn refuse(self, link: &Link, reason: String) {
         let refused = MqttError::NotSent {
             topic: self.staged.topic.clone(),
-            reason: ended.to_string(),
+            reason,
         };
         self.answer(link, Err(refused));
     }

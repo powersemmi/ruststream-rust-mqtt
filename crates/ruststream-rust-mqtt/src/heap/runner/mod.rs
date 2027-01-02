@@ -241,6 +241,8 @@ struct State<'net> {
     waiting: Option<HeldPublish>,
     /// The `QoS` 0 deliveries dropped since the session began.
     drops: Drops,
+    /// A shutdown was asked for while a publish was held: none is held from now on.
+    stopping: bool,
     /// The delivery just routed found a full queue.
     held_back: bool,
     /// The number of the last delivery that went to several subscriptions.
@@ -275,12 +277,17 @@ impl State<'_> {
     }
 
     /// What the session waits for besides packets and commands: an overdue SUBACK, the overdue
-    /// acknowledgement a held publish needs, or room for a delivery set aside.
+    /// acknowledgement a held publish needs, a shutdown behind that publish, or room for a
+    /// delivery set aside.
     fn poll_due<Deadline: Future<Output = ()>>(
         &mut self,
         cx: &mut Context<'_>,
+        link: &Link,
         unacknowledged: Pin<&mut Option<Deadline>>,
     ) -> Poll<Due> {
+        if self.waiting.is_some() && (self.stopping || link.stopping.poll_wait(cx).is_ready()) {
+            return Poll::Ready(Due::Stop);
+        }
         if let Poll::Ready(at) = self.poll_overdue(cx) {
             return Poll::Ready(Due::Overdue(at));
         }
@@ -343,16 +350,17 @@ async fn serve<N: Network, Stream: Read + Write>(
         parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),
         waiting: None,
         drops: Drops::default(),
+        stopping: false,
         held_back: false,
         fans: 0,
         held: Vec::new(),
     };
     let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
-    // No shutdown is served while a publish is held, so a failure is what ends the session then.
+    // A shutdown refuses the held publish itself, so only a failure leaves one here.
     if let Err(error) = &ended
         && let Some(publish) = state.waiting.take()
     {
-        publish.refuse(link, error);
+        publish.refuse(link, error.to_string());
         state.end_wait();
     }
     report_unacknowledged(client);
@@ -392,12 +400,15 @@ enum Due {
     Unacknowledged,
     /// A delivery set aside has room in its queue.
     Room,
+    /// A shutdown waits behind the held publish.
+    Stop,
 }
 
 /// Serves packets, commands and timers until a shutdown or a failure.
 ///
 /// A publish the server's receive maximum holds back waits in `state`: the commands behind it are
-/// not served, and each acknowledgement that frees a place tries it again.
+/// not served, and each acknowledgement that frees a place tries it again. A shutdown refuses it,
+/// so that the commands behind it, the shutdown among them, are served.
 async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
@@ -430,7 +441,7 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
         };
         // The deadlines come first: a socket that always has a packet must not outlast them.
         match select4(
-            poll_fn(|cx| state.poll_due(cx, unacknowledged.as_mut())),
+            poll_fn(|cx| state.poll_due(cx, link, unacknowledged.as_mut())),
             next_header,
             next_command,
             ping.as_mut(),
@@ -439,6 +450,15 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
         {
             // The next turn moves what has room now.
             Either4::First(Due::Room) => continue,
+            Either4::First(Due::Stop) => {
+                state.stopping = true;
+                if let Some(publish) = state.waiting.take() {
+                    publish.refuse(link, "the broker is shutting down".to_string());
+                }
+                unacknowledged.set(None);
+                state.end_wait();
+                continue;
+            }
             Either4::First(Due::Overdue(at)) => return Err(state.give_up(at, keep_alive)),
             Either4::First(Due::Unacknowledged) => {
                 return Err(MqttError::NoAnswer {
