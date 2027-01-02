@@ -14,9 +14,29 @@ The broker, its runner and its deliveries carry the same three numbers, and a br
 
 `MESSAGES` is the number of receive buffers.
 A delivery holds one from its arrival until its handler settles it or drops it, so this is how many deliveries wait or are in hand at once.
-The session asks the server to keep at most one fewer `QoS` 1 and 2 deliveries in flight, so a buffer stays free for the server's answers.
 When every buffer is held, the runner stops reading the connection until a handler settles one: that is the back-pressure of the device, and it reaches the server through the TCP window.
-A device whose handlers are slow, or that acknowledge late, takes more buffers; the minimum is two.
+A device whose handlers are slow, or that acknowledge late, takes more buffers.
+
+One buffer is always the runner's, to read the next packet into, and the rest are halved between the server and the handlers:
+
+`1 + receive maximum + QoS 0 in handlers = MESSAGES`
+
+The receive maximum is how many `QoS` 1 and 2 deliveries the session lets the server keep in flight.
+`QoS` 0 in handlers is `(MESSAGES - 1) / 2`, rounded down, and the receive maximum is the rest.
+
+| `MESSAGES` | receive maximum | `QoS` 0 in handlers |
+|---|---|---|
+| 3 | 1 | 1 |
+| 4 | 2 | 1 |
+| 8 | 4 | 3 |
+
+With four buffers, `QoS` 0 is handled one at a time, however many handlers there are.
+A service that needs more names a larger `MESSAGES`.
+The minimum is three: one buffer to read into, one for the server and one for a handler.
+
+While an answer of the server is awaited, a `SUBACK` or a free place for a publish, the runner reads on even with no buffer free.
+A `QoS` 0 delivery that finds none is dropped, and a `QoS` 1 or 2 one takes the buffer of a queued `QoS` 0 delivery, which is dropped.
+The log reports the first drop with the subscription, the size and `MESSAGES`, and the total as it grows.
 
 `PACKET` is the size in bytes of each receive buffer and each send buffer, so it is the largest packet in either direction.
 The session announces it to the server as its maximum packet size, and the server never sends a larger one.

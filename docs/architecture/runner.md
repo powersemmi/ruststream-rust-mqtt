@@ -45,6 +45,7 @@ A PUBLISH goes to the subscription that matches it, and the delivery holds the b
 The buffer returns to the pool when the handler settles the delivery.
 When every receive buffer is held, the runner stops reading the connection until a handler settles one.
 That is the flow control of the device, and the number of buffers is the `MESSAGES` of the [memory](../components/broker/memory.md).
+While an answer of the server is awaited, the runner reads on and drops the `QoS` 0 deliveries that find no buffer.
 
 A publish is encoded by the publisher into one of two send buffers and the runner writes it.
 The buffer returns to the pool when the runner has written the packet, and a publisher waits for a free one when both are in use.

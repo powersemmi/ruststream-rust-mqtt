@@ -132,8 +132,10 @@ fn start(spawner: Spawner, stack: Stack<'static>) {
 
 `MqttState<MESSAGES, PACKET, SUBSCRIPTIONS>` fixes the memory: how many deliveries are held at once
 (default 4), the largest packet in bytes (1024) and how many subscriptions are open (8). The memory
-is about `(MESSAGES + 2) * PACKET` bytes. While every receive buffer is held, the runner stops
-reading the connection.
+is about `(MESSAGES + 2) * PACKET` bytes, and three receive buffers are the minimum. One is the
+runner's, and the rest are halved between the `QoS` 1 and 2 deliveries the server may have in flight
+and the `QoS` 0 ones the handlers hold. While every receive buffer is held, the runner stops reading
+the connection.
 
 ## Write a compio service
 

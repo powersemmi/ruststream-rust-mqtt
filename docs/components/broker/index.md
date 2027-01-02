@@ -30,7 +30,12 @@ A lost connection ends every subscription's stream, and the app's run returns on
 [`Control::stream_ended`](api:ruststream::runtime::Control::stream_ended) then reads `true`, which is how device code tells this from a run that was asked to stop before it connects again.
 
 The wait for an answer of the server, a `SUBACK` or an acknowledgement that frees a place for a publish, is limited to the keep-alive interval, and past it the session ends with [`MqttError::NoAnswer`](api:ruststream_rust_mqtt::MqttError::NoAnswer).
-A server drops such an answer when its queue for the client is full, which mosquitto bounds with `max_queued_messages`.
+The answer stands behind what the server has queued for the client, so the keep-alive has to be longer than the time the link takes to carry that queue: the queue in bytes over the rate of the link.
+A queue of 1000 messages of 1 KiB inside a keep-alive of a minute needs 17 KB/s.
+A server may also drop the answer when that queue is full.
+
+A stream that outruns the link for good is past any deadline: subscribe it at `QoS` 1, or start with a fresh session.
+A start that fails loses the `QoS` 0 messages that had piled up, and the next start does not read them.
 Without a keep-alive the wait has no limit, and a start may wait for ever.
 
 ## The two variants

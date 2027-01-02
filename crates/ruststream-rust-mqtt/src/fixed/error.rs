@@ -64,7 +64,8 @@ pub enum MqttError {
         waited: Duration,
     },
     /// The session ended while a publish waited for a packet identifier: the message was never
-    /// written, and publishing it again makes no duplicate.
+    /// written, and publishing it again makes no duplicate. A publish that waited as the broker
+    /// shut down answers [`Self::NotConnected`], with the same guarantee.
     #[error("mqtt publish not sent: {0}")]
     NotSent(&'static str),
     /// The server ended the session with a DISCONNECT.
