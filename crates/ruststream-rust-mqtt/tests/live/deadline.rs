@@ -14,10 +14,10 @@ use std::thread;
 use embedded_io_adapters::tokio_1::FromTokio;
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write as AsyncWrite};
 use futures::future::join_all;
-use futures::{join, poll};
+use futures::{StreamExt, join, poll};
 use ruststream::runtime::Control;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, PublishError, PublishExt};
-use ruststream::{ConnectedBroker, Deserialized, SubscriptionSource, subscriber};
+use ruststream::{ConnectedBroker, Deserialized, Subscriber, SubscriptionSource, subscriber};
 use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttError, MqttPublish, MqttPublisher, MqttTopic,
     Network, Qos,
@@ -169,11 +169,13 @@ async fn a_subscribe_whose_connection_ends_is_answered() {
 async fn a_held_publish_without_room_is_not_sent() {
     let url = scripted(|stream| {
         greet(stream, 1, 1)?;
+        grant(stream)?;
         next_publish(stream)?;
         drain(stream);
         Ok(())
     });
     let connected = connect(live_broker(&url)).await;
+    let mut watched = open(&connected, "watched", Qos::AtMostOnce).await;
     let publisher = publisher_of(&connected, MqttPublish::default()).await;
     send(&publisher, b"first").await.expect("there is room");
     let error = send(&publisher, b"second").await.expect_err("no PUBACK");
@@ -185,6 +187,12 @@ async fn a_held_publish_without_room_is_not_sent() {
                 .into(),
         }
     );
+    // The held publish is answered before the session closes; the subscription's stream ends
+    // once it has.
+    let mut deliveries = pin!(watched.stream());
+    timeout(WAIT, async { while deliveries.next().await.is_some() {} })
+        .await
+        .expect("the session ends");
     assert_eq!(
         send(&publisher, b"third").await,
         Err(MqttError::NotConnected)
