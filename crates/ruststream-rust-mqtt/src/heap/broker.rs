@@ -236,6 +236,8 @@ impl ConnectedBroker for ConnectedMqttBroker {
     type Error = MqttError;
     type Closed = ClosedMqttBroker;
 
+    /// Ends the session with a DISCONNECT. A publish held for a place under the server's receive
+    /// maximum is refused with [`MqttError::NotSent`]: nothing of it was written.
     async fn shutdown(self) -> Result<Self::Closed, Self::Error> {
         {
             match self.backend {

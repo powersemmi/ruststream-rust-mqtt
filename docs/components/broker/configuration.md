@@ -24,6 +24,7 @@ The client id is the identity of the session on the server.
 It starts empty, which asks the server to assign one, and a session that outlives a connection needs an id of its own.
 The keep-alive is the interval, in whole seconds, after which the runner pings an idle connection; it defaults to 60 seconds and zero turns pings off.
 A server may name another interval in its answer to the connection, and that one then counts.
+The keep-alive is also the [limit on an awaited answer](index.md#when-the-session-ends-on-its-own) of the server, and zero takes that limit away.
 [`credentials`](api:ruststream_rust_mqtt::MqttConfig::credentials) sets the user name and the password, and the `Debug` form of the config shows the user and never the password.
 
 [`persistent_session`](api:ruststream_rust_mqtt::MqttConfig::persistent_session) resumes the session the server keeps for the client id instead of starting a clean one, and asks the server to keep it for the given time after the connection ends.
