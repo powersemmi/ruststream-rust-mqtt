@@ -34,7 +34,7 @@ The answer stands behind what the server has queued for the client, so the keep-
 A queue of 1000 messages of 1 KiB inside a keep-alive of a minute needs 17 KB/s.
 A server may also drop the answer when that queue is full.
 
-A stream that outruns the link for good is past any deadline: subscribe it at `QoS` 1, or start with a fresh session.
+A stream that outruns the link for good is past any deadline: publish and subscribe it at `QoS` 1 (the lower of the two applies to a delivery), or start with a fresh session.
 A start that fails loses the `QoS` 0 messages that had piled up, and the next start does not read them.
 Without a keep-alive the wait has no limit, and a start may wait for ever.
 
