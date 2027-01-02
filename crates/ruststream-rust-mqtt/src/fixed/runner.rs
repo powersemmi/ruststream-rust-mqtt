@@ -124,8 +124,8 @@ impl<const PACKET: usize> Reader<PACKET> {
     }
 
     /// Reads until a whole packet sits in the buffer, taking a receive buffer first if the
-    /// reader has none yet, which is the case at the start of the session alone. It reads no byte past the packet, so the next one starts at the front
-    /// of the next buffer.
+    /// reader has none yet, which is the case at the start of the session alone. It reads no byte
+    /// past the packet, so the next one starts at the front of the next buffer.
     ///
     /// # Cancel safety
     ///
