@@ -12,8 +12,7 @@ import TabItem from '@theme/TabItem';
 The connection is always read: a `QoS` 0 message that finds no room is dropped, and a `QoS` 1 or 2 one is never dropped.
 
 With a heap, the room is the queue of the subscription: 16 deliveries wait while the handler has not taken them.
-[`buffer`](api:ruststream_rust_mqtt::MqttFilter::buffer) on the descriptor sets another number, and the room is taken when the subscription opens.
-[`MqttTopic`](api:ruststream_rust_mqtt::MqttTopic::buffer) has the same step.
+`.buffer(..)` on [`MqttTopic`](./index.md) or [`MqttFilter`](./mqtt-filter.md) sets another number, and the room is taken when the subscription opens.
 A `QoS` 1 or 2 delivery enters a full queue too, and the receive maximum of 32 that the session announces bounds how many do.
 
 Without a heap, the room is the receive buffers of [`MqttState`](../broker/memory.md), shared by all subscriptions.
