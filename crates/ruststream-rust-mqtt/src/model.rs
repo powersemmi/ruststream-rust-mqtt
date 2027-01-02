@@ -35,10 +35,12 @@ pub(crate) struct Msg {
     pub(crate) q1: bool,
     /// The order within the subscription, renumbered after every step.
     pub(crate) seq: u8,
-    /// Whether this one owns the acknowledgement (a copy settles nothing).
+    /// Whether the server's count still hangs on this one.
     pub(crate) owner: bool,
-    /// Whether the packet reaches the second subscription as well.
+    /// Whether the packet reaches further subscriptions as well.
     pub(crate) fan: bool,
+    /// Device variant: the shared packet this is a part of; 0 for a packet of one subscription.
+    pub(crate) packet: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,12 +53,15 @@ pub(crate) enum Packet {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Handler {
     pub(crate) sub: u8,
-    /// `true` for each `QoS` 1 delivery the handler holds, and whether it owns the ack.
-    pub(crate) held: Vec<(bool, bool)>,
+    /// `true` for each `QoS` 1 delivery the handler holds, whether it owns the ack, and its
+    /// [`Msg::packet`].
+    pub(crate) held: Vec<(bool, bool, u8)>,
     /// Publishes still to make before it settles.
     left: u8,
     /// Its publish is the one the heap runner is sending.
     pub(crate) blocked: bool,
+    /// It has no publish to make, so a turn of the executor is all it needs to settle.
+    pub(crate) quick: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -74,16 +79,14 @@ pub(crate) struct State {
     pub(crate) ids: u8,
     /// Device variant: the publish in the reader's own buffer.
     pub(crate) rx: Option<Msg>,
-    /// Device variant, as it is today: the reader holds one of the buffers.
-    pub(crate) has: bool,
-    /// Device variant: a packet being copied for a second subscription.
-    pub(crate) copying: Option<Msg>,
     /// Heap variant: the subscription of each acknowledgement queued behind a publish the runner
     /// is still sending.
     pub(crate) unacked: Vec<u8>,
     /// Acknowledgements the server counts again by subscription: the ones it resends after a
     /// lost connection, before anything new.
     redeliver: Vec<u8>,
+    /// The subscription of each packet a part of which ended without a settlement.
+    pub(crate) abandoned: Vec<u8>,
     /// Device variant: the subscriptions, a bit each, whose stream was not polled after the wake
     /// that queued a delivery: nothing wakes them again.
     pub(crate) asleep: u8,
@@ -93,22 +96,21 @@ pub(crate) struct State {
     ended: bool,
 }
 
-/// The changes to today's code under test; all off is today's code.
+/// The parts of the runners' rule a walk may take out, each to show what it is there for.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Rule {
-    /// While an answer is awaited the runner keeps reading (the device variant then also keeps
-    /// the reader's buffer out of every queue).
-    pub(crate) keep_reading: bool,
-    /// A `QoS` 0 delivery that does not fit is dropped while an answer is awaited.
+    /// A `QoS` 0 delivery that finds no room is dropped, so the connection is always read.
     pub(crate) drop_q0: bool,
-    /// A queued `QoS` 0 delivery is dropped to make room for a `QoS` 1 one.
+    /// Device variant: a queued `QoS` 0 delivery gives its buffer up to a `QoS` 1 one.
     pub(crate) evict_q0: bool,
-    /// How many `QoS` 0 deliveries the handlers may hold at once.
+    /// Device variant: only one whose buffer no handler reads.
+    pub(crate) evict_whole: bool,
+    /// Device variant: the handlers with only a settlement left run before anything is dropped.
+    pub(crate) yields: bool,
+    /// How many `QoS` 0 deliveries, parts included, the handlers may hold at once.
     pub(crate) handler_q0: Option<u8>,
-    /// How many buffers `QoS` 0 deliveries may take at all, queued or held.
-    pub(crate) buffer_q0: Option<u8>,
-    /// A delivery is handed out only once a packet identifier is reserved for its first publish.
-    pub(crate) reserve_id: bool,
+    /// Device variant: a shared packet is acknowledged after its last part, not its first.
+    pub(crate) after_last: bool,
     /// Held deliveries reach a subscription as it joins the table, not at its SUBACK.
     pub(crate) release_at_join: bool,
     /// Device variant: a stream says it is not ready while its oldest delivery waits for a place.
@@ -134,7 +136,7 @@ pub(crate) struct Config {
     pub(crate) embassy: bool,
     /// A persistent session: the server sends before the SUBSCRIBE.
     pub(crate) resumed: bool,
-    /// The first subscription's packets reach the second one too.
+    /// The first subscription's packets reach the others too (the heap variant: the second).
     pub(crate) fan: bool,
     /// The answers the server may drop: [`SUB_ACK`], [`PUB_ACK`].
     pub(crate) lost: u8,
@@ -142,11 +144,13 @@ pub(crate) struct Config {
     pub(crate) deadline: bool,
     /// How many times the connection may be lost, at any point.
     pub(crate) drops: u8,
+    /// How many parts may end without a settlement: a nack, a handler that drops the message.
+    pub(crate) abandons: u8,
     pub(crate) rule: Rule,
 }
 
 impl Config {
-    pub(crate) const TODAY: Self = Self {
+    pub(crate) const PLAIN: Self = Self {
         subs: 1,
         workers: 1,
         batch: 1,
@@ -161,13 +165,14 @@ impl Config {
         lost: 0,
         deadline: false,
         drops: 0,
+        abandons: 0,
         rule: Rule {
-            keep_reading: false,
             drop_q0: false,
             evict_q0: false,
+            evict_whole: false,
+            yields: false,
             handler_q0: None,
-            buffer_q0: None,
-            reserve_id: false,
+            after_last: false,
             release_at_join: false,
             hint_hides_blocked: false,
         },
@@ -192,7 +197,9 @@ pub(crate) enum Step {
     Settle {
         sub: u8,
     },
-    Copy,
+    Abandon {
+        sub: u8,
+    },
     Drop(Msg),
     /// The server's queue to the client was full: an answer never comes.
     LoseAnswer,
@@ -248,19 +255,6 @@ impl State {
         sub < self.opened || (sub == self.opened && self.step == 2)
     }
 
-    /// The identifiers nobody holds.
-    fn free_ids(&self, config: &Config) -> u8 {
-        let reserved = if config.rule.reserve_id {
-            self.handlers.iter().filter(|h| h.left > 0).count()
-        } else {
-            0
-        };
-        config
-            .pids
-            .saturating_sub(self.ids)
-            .saturating_sub(u8::try_from(reserved).unwrap_or(u8::MAX))
-    }
-
     /// Whether somebody waits for an answer only the wire can bring.
     pub(crate) fn awaited<R: Runner>(&self, config: &Config) -> u8 {
         let mut awaited = 0;
@@ -294,16 +288,16 @@ impl State {
             .chain(self.queues.iter().flatten())
             .chain(&self.held)
             .chain(&self.rx)
-            .chain(&self.copying)
             .filter(|msg| msg.q1 && msg.owner)
-            .count();
+            .map(|msg| msg.packet);
         let handled = self
             .handlers
             .iter()
             .flat_map(|h| &h.held)
-            .filter(|(q1, owner)| *q1 && *owner)
-            .count();
-        u8::try_from(msgs + handled + self.unacked.len()).unwrap_or(u8::MAX)
+            .filter(|(q1, owner, _)| *q1 && *owner)
+            .map(|&(_, _, packet)| packet);
+        let counted = packets(msgs.chain(handled));
+        u8::try_from(counted + self.unacked.len() + self.abandoned.len()).unwrap_or(u8::MAX)
     }
 
     /// The session after a lost connection. The crate ends every stream and answers everyone who
@@ -322,20 +316,28 @@ impl State {
             .iter()
             .flatten()
             .chain(&self.held)
-            .chain(&self.rx)
-            .chain(&self.copying);
-        let unsettled = wire
-            .chain(client)
-            .filter(|msg| msg.q1 && msg.owner)
-            .map(|msg| msg.sub)
-            .chain(
-                self.handlers
-                    .iter()
-                    .flat_map(|h| h.held.iter().map(|held| (h.sub, held)))
-                    .filter(|(_, (q1, owner))| *q1 && *owner)
-                    .map(|(sub, _)| sub),
-            )
-            .chain(self.unacked.iter().copied());
+            .chain(&self.rx);
+        // A shared packet comes again once.
+        let mut seen = Vec::new();
+        let mut once = |packet: u8| {
+            let new = packet == 0 || !seen.contains(&packet);
+            seen.push(packet);
+            new
+        };
+        let mut unsettled = self.unacked.clone();
+        unsettled.extend(&self.abandoned);
+        for msg in wire.chain(client).filter(|msg| msg.q1 && msg.owner) {
+            if once(msg.packet) {
+                unsettled.push(if msg.packet == 0 { msg.sub } else { 0 });
+            }
+        }
+        for handler in &self.handlers {
+            for &(q1, owner, packet) in &handler.held {
+                if q1 && owner && once(packet) {
+                    unsettled.push(if packet == 0 { handler.sub } else { 0 });
+                }
+            }
+        }
         for sub in unsettled {
             next.redeliver[usize::from(sub)] += 1;
         }
@@ -349,7 +351,6 @@ impl State {
             .flatten()
             .chain(&self.held)
             .chain(&self.rx)
-            .chain(&self.copying)
             .filter(move |msg| msg.sub == sub)
     }
 
@@ -366,7 +367,6 @@ impl State {
                 .chain(self.queues.iter_mut().flatten())
                 .chain(&mut self.held)
                 .chain(&mut self.rx)
-                .chain(&mut self.copying)
                 .filter(|msg| msg.sub == sub)
                 .collect();
             let mut seqs: Vec<u8> = all.iter().map(|msg| msg.seq).collect();
@@ -376,24 +376,52 @@ impl State {
                 msg.seq = u8::try_from(seqs.partition_point(|seq| *seq < msg.seq)).unwrap_or(0);
             }
         }
+        self.renumber_packets();
         self.handlers.sort_unstable();
     }
 
-    /// The copy of `msg` the second subscription gets: newer than all it holds, older than all
+    /// Every [`Msg::packet`] the client holds.
+    fn packet_ids(&mut self) -> impl Iterator<Item = &mut u8> {
+        let msgs = self
+            .queues
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.held)
+            .chain(&mut self.rx)
+            .map(|msg| &mut msg.packet);
+        let handled = self.handlers.iter_mut().flat_map(|h| &mut h.held);
+        msgs.chain(handled.map(|held| &mut held.2))
+            .filter(|packet| **packet != 0)
+    }
+
+    fn renumber_packets(&mut self) {
+        let mut ids: Vec<u8> = self.packet_ids().map(|id| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in self.packet_ids() {
+            *id = u8::try_from(ids.partition_point(|other| *other < *id) + 1).unwrap_or(0);
+        }
+    }
+
+    /// An identity for one more shared packet.
+    pub(crate) fn new_packet(&mut self) -> u8 {
+        self.packet_ids().map(|id| *id).max().unwrap_or(0) + 1
+    }
+
+    /// The copy of `msg` the subscription `sub` gets: newer than all it holds, older than all
     /// that is still on the wire.
-    pub(crate) fn copy_for_second(&mut self, msg: Msg) -> Msg {
-        let seq = self.client(1).map(|m| m.seq + 1).max().unwrap_or(0);
+    pub(crate) fn copy_for(&mut self, msg: Msg, sub: u8) -> Msg {
+        let seq = self.client(sub).map(|m| m.seq + 1).max().unwrap_or(0);
         for packet in &mut self.wire {
             if let Packet::Publish(m) = packet
-                && m.sub == 1
+                && m.sub == sub
             {
                 m.seq = m.seq.saturating_add(seq + 1);
             }
         }
         Msg {
-            sub: 1,
+            sub,
             seq,
-            owner: false,
             fan: false,
             ..msg
         }
@@ -406,6 +434,20 @@ impl State {
         self.held = kept;
         self.queues[usize::from(sub)].extend(released);
     }
+}
+
+/// How many packets the parts name: each unshared one, and each shared one once.
+pub(crate) fn packets(parts: impl Iterator<Item = u8>) -> usize {
+    let mut shared = Vec::new();
+    let mut alone = 0;
+    for packet in parts {
+        if packet == 0 {
+            alone += 1;
+        } else if !shared.contains(&packet) {
+            shared.push(packet);
+        }
+    }
+    alone + shared.len()
 }
 
 /// Every step of the server, the openings and the handlers.
@@ -449,6 +491,7 @@ fn world<R: Runner>(
                 seq: 200,
                 owner: true,
                 fan,
+                packet: 0,
             };
             let mut next = state.clone();
             if resend {
@@ -552,6 +595,33 @@ fn answers<R: Runner>(config: &Config, state: &State, out: &mut Vec<(Step, State
     }
 }
 
+/// The handler at `at` ends without a settlement: its parts free their buffers, and the server
+/// counts their packets until the session resumes.
+fn abandon(state: &State, at: usize) -> State {
+    let mut next = state.clone();
+    let gone = next.handlers.remove(at);
+    for (q1, owner, packet) in gone.held {
+        if !q1 || !owner {
+            continue;
+        }
+        if packet == 0 {
+            next.abandoned.push(gone.sub);
+        } else {
+            next.abandoned.push(0);
+            let queued = next.queues.iter_mut().flatten().chain(&mut next.held);
+            for msg in queued.filter(|msg| msg.packet == packet) {
+                msg.owner = false;
+            }
+            let handled = next.handlers.iter_mut().flat_map(|h| &mut h.held);
+            for held in handled.filter(|held| held.2 == packet) {
+                held.1 = false;
+            }
+        }
+    }
+    next.abandoned.sort_unstable();
+    next
+}
+
 /// A handler takes what waits, publishes, and settles.
 fn handlers<R: Runner>(
     config: &Config,
@@ -563,7 +633,7 @@ fn handlers<R: Runner>(
         .handlers
         .iter()
         .flat_map(|h| &h.held)
-        .filter(|(q1, _)| !q1)
+        .filter(|(q1, ..)| !q1)
         .count();
     for sub in 0..config.subs {
         let served = if config.embassy {
@@ -574,9 +644,6 @@ fn handlers<R: Runner>(
         let busy = state.handlers.iter().filter(|h| h.sub == sub).count();
         let queue = &state.queues[usize::from(sub)];
         if !served || busy >= usize::from(config.workers) || queue.is_empty() {
-            continue;
-        }
-        if config.rule.reserve_id && state.free_ids(config) == 0 {
             continue;
         }
         let mut q0 = q0_held;
@@ -605,13 +672,14 @@ fn handlers<R: Runner>(
             let mut next = state.clone();
             let held = next.queues[usize::from(sub)]
                 .drain(..taken)
-                .map(|msg| (msg.q1, msg.owner))
+                .map(|msg| (msg.q1, msg.owner, msg.packet))
                 .collect();
             next.handlers.push(Handler {
                 sub,
                 held,
                 left: publishes,
                 blocked: false,
+                quick: publishes == 0,
             });
             out.push((Step::Take { sub, publishes }, next));
         }
@@ -622,16 +690,18 @@ fn handlers<R: Runner>(
             let mut next = state.clone();
             let settled = next.handlers.remove(at);
             if blocked {
-                let acks = settled.held.iter().filter(|(q1, own)| *q1 && *own).count();
+                let acks = settled.held.iter().filter(|(q1, own, _)| *q1 && *own);
+                let acks = acks.count();
                 next.unacked.extend(std::iter::repeat_n(sub, acks));
                 next.unacked.sort_unstable();
             }
             out.push((Step::Settle { sub }, next));
+            if state.abandoned.len() < usize::from(config.abandons) {
+                out.push((Step::Abandon { sub }, abandon(state, at)));
+            }
         } else if !blocked {
-            // A reservation is the handler's own: only the others' count against it.
-            let free = state.free_ids(config) + u8::from(config.rule.reserve_id);
             let mut next = state.clone();
-            if free > 0 && state.ids < config.pids {
+            if state.ids < config.pids {
                 next.ids += 1;
                 next.handlers[at].left -= 1;
                 next.wire.push(Packet::PubAck);
@@ -701,7 +771,7 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
         }
         for (step, mut next) in std::mem::take(&mut out) {
             if let Step::Drop(msg) = step
-                && (msg.q1 || state.awaited::<R>(config) == 0)
+                && msg.q1
             {
                 return Err(Broken {
                     why: "a delivery was dropped that must be kept".into(),

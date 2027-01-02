@@ -42,7 +42,7 @@ impl<const COUNTS_COPIES: bool> Runner for Heap<COUNTS_COPIES> {
             copies += usize::from(!msg.owner);
         }
         for handler in &state.handlers {
-            for &(_, owner) in handler.held.iter().filter(|(q1, _)| *q1) {
+            for &(_, owner, _) in handler.held.iter().filter(|(q1, ..)| *q1) {
                 firsts += usize::from(handler.sub == 0);
                 copies += usize::from(!owner);
             }
@@ -63,7 +63,10 @@ impl<const COUNTS_COPIES: bool> Runner for Heap<COUNTS_COPIES> {
             return;
         }
         if msg.fan && state.joined(1) {
-            let copy = state.copy_for_second(msg);
+            let copy = Msg {
+                owner: false,
+                ..state.copy_for(msg, 1)
+            };
             place(config, state, copy);
         }
         place(config, state, msg);
@@ -86,12 +89,12 @@ impl<const COUNTS_COPIES: bool> Runner for Heap<COUNTS_COPIES> {
 }
 
 const STATED: Rule = Rule {
-    keep_reading: true,
     drop_q0: true,
     evict_q0: false,
+    evict_whole: false,
+    yields: false,
     handler_q0: None,
-    buffer_q0: None,
-    reserve_id: false,
+    after_last: false,
     release_at_join: true,
     hint_hides_blocked: false,
 };
@@ -101,7 +104,7 @@ const BASE: Config = Config {
     buffers: 1,
     wire: 1,
     rule: STATED,
-    ..Config::TODAY
+    ..Config::PLAIN
 };
 
 #[test]
@@ -229,7 +232,7 @@ fn the_rule_holds_over_the_wider_ranges() {
                             lost: SUB_ACK | PUB_ACK,
                             deadline: true,
                             rule: STATED,
-                            ..Config::TODAY
+                            ..Config::PLAIN
                         });
                     }
                 }
