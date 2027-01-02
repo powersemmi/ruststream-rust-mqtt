@@ -65,6 +65,9 @@ const SEND_MAXIMUM: usize = 32;
 const SUBSCRIPTION_IDENTIFIERS: usize = 4;
 /// How many user properties a packet carries, in either direction.
 const USER_PROPERTIES: usize = 16;
+/// How many packets are read before a turn looks at the commands and the ping timer first: a
+/// socket that always has a packet would keep both waiting for as long as it does.
+const PACKETS_IN_A_ROW: u32 = 32;
 
 /// The client the runner drives over a network's stream.
 type Session<Stream> = Client<
@@ -419,13 +422,22 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
     let mut ping = pin!(rearm());
     // Of the held publish: counts from the start of its wait, and anew from every acknowledgement.
     let mut unacknowledged = pin!(None);
+    let mut packets = 0;
     loop {
         if !state.parked.is_empty() {
             unpark(&mut state.parked);
         }
         let read = state.parked.is_empty() || state.awaited();
+        let others_first = packets == PACKETS_IN_A_ROW;
+        if others_first {
+            packets = 0;
+        }
         let next_header = async {
             if read {
+                // Not ready on its first poll, so the arms after this one get theirs.
+                if others_first {
+                    yield_now().await;
+                }
                 client.poll_header().await
             } else {
                 pending().await
@@ -467,6 +479,7 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
                 });
             }
             Either4::Second(header) => {
+                packets += 1;
                 let header = header.map_err(lost)?;
                 let event = client.poll_body(header).await.map_err(lost)?;
                 // Only an acknowledgement that frees a place is a reason to try again.
