@@ -18,7 +18,8 @@ It is a model of the server: it keeps the subscriptions, the retained message of
 The clock is the test's: [`advance`](api:ruststream::testing::embedded::TestApp::advance) moves it, and a `retry_after` copy comes back once its delay has passed.
 
 The deliveries a test holds at once are bounded by the [memory](../broker/memory.md) of the broker: a handler that has not settled a delivery keeps its receive buffer, as on the device.
-`TestApp` drops no `QoS` 0 delivery, so a test does not tell whether the room is large enough: take it from the [calculation](../subscriptions/buffer.md#how-much-room).
+`TestApp` drops no `QoS` 0 delivery: on a device, the publish of the test fails instead once every receive buffer is held, and `message(..).publish()` panics.
+A passing test does not tell whether the room is large enough: take it from the [calculation](../subscriptions/buffer.md#how-much-room).
 A persistent session and its redelivery, the receive window and the handshakes behind QoS 1 and 2 belong to the server, and the [live stand](./live.md) tests them.
 The assertions on the options of a publish, such as `with_options`, read the steps and the retain flag of an `Out` slot.
 

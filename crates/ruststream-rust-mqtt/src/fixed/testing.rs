@@ -7,6 +7,9 @@
 //! a PUBLISH from the server, so a delivery holds a buffer of the broker's memory and a publish
 //! too large for it is refused.
 //!
+//! No `QoS` 0 delivery is dropped here. Once every receive buffer is held, a publish fails instead:
+//! a publish of the service returns an error, and a publish of the test panics.
+//!
 //! The transport is a model of the server. A publish reaches every subscription whose filter
 //! matches its topic, at the lesser of the two qualities of service; a share group takes one
 //! copy, which its members take in turn. A subscription that is not shared receives the retained
