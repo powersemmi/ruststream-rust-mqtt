@@ -793,25 +793,26 @@ fn route<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         table.reach(&delivery.identifiers, delivery.topic(), |member, _| {
             let _ = targets.push(member);
         });
-        if !targets.is_empty() {
-            return Some(delivery);
+        match targets[..] {
+            // A `QoS` 0 delivery nobody takes is gone, as at-most-once allows; an acknowledged
+            // one waits for its subscription. It is held under the lock that found no route, so
+            // a subscription that joins finds it.
+            [] => {
+                if qos != Qos::AtMostOnce {
+                    table.hold(delivery);
+                }
+                None
+            }
+            [only] => {
+                table.push(only, delivery);
+                None
+            }
+            _ => Some(delivery),
         }
-        // A `QoS` 0 delivery nobody takes is gone, as at-most-once allows; an acknowledged one
-        // waits for its subscription. It is held under the lock that found no route, so a
-        // subscription that joins finds it.
-        if qos != Qos::AtMostOnce {
-            table.hold(delivery);
-        }
-        None
     });
     let Some(delivery) = routed else {
         return;
     };
-    if targets.len() == 1 {
-        link.table
-            .lock(|table| table.borrow_mut().push(targets[0], delivery));
-        return;
-    }
     state.copying = Some(Copying {
         source: delivery,
         targets,
