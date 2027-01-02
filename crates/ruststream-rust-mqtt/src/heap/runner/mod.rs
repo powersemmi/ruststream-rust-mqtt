@@ -46,8 +46,9 @@ use rust_mqtt::types::{
 };
 use ruststream::diagnostics::warn;
 
-use self::delivery::{Drops, Parked, deliver, poll_room, unpark};
+use self::delivery::{Parked, deliver, poll_room, unpark};
 use self::publish::{HeldPublish, try_publish};
+use crate::drops::Drops;
 use crate::heap::error::MqttError;
 use crate::heap::link::{Command, Link, Phase, Shared, SubscribeRequest};
 use crate::network::Network;
@@ -346,7 +347,7 @@ async fn serve<N: Network, Stream: Read + Write>(
         pending: Vec::with_capacity(SUBSCRIBE_MAXIMUM),
         parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),
         waiting: None,
-        drops: Drops::default(),
+        drops: Drops::new(),
         stopping: false,
         held_back: false,
         fans: 0,

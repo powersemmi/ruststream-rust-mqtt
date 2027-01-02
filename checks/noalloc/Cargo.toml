@@ -39,7 +39,8 @@ embassy-time = { version = "0.5.1", optional = true }
 assert_no_alloc = { version = "1.1.2", optional = true }
 
 [dev-dependencies]
-ruststream = { version = "0.8", default-features = false, features = ["testing", "macros", "embassy", "conformance"] }
+ruststream = { version = "0.8", default-features = false, features = ["testing", "macros", "embassy", "conformance", "log"] }
+log = { version = "0.4", features = ["std"] }
 static_cell = "2"
 trybuild = "1.0.122"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util", "io-util"] }
@@ -58,6 +59,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "
 [[test]]
 name = "suite"
 path = "tests/main.rs"
+
+# A binary of its own: it installs the process's logger.
+[[test]]
+name = "drops"
+path = "tests/drops.rs"
 
 # The device examples the site shows, built without `alloc` from the crate's own example files;
 # each carries its tests, which `cargo test` runs.

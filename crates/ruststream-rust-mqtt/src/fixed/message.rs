@@ -24,6 +24,10 @@ use crate::qos::Qos;
 /// redeliver when a persistent session resumes; `nack(false)` acknowledges it, which is how a
 /// delivery is dropped.
 ///
+/// A handler holds a `QoS` 0 delivery against the share
+/// [`MqttState`](crate::MqttState) gives them: with four receive buffers one is handled at a time,
+/// and the next waits until it is dropped.
+///
 /// Headers are the MQTT 5 user properties; the content type, response topic and correlation
 /// data arrive as the `content-type`, `reply-to` and `correlation-id` headers.
 ///
@@ -134,6 +138,18 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             }
             #[cfg(feature = "testing")]
             Some(Mode::InProcess) => Ok(()),
+        }
+    }
+}
+
+impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Drop
+    for MqttMessage<MESSAGES, PACKET, SUBSCRIPTIONS>
+{
+    fn drop(&mut self) {
+        if self.inbound.qos == Qos::AtMostOnce {
+            self.link
+                .table
+                .lock(|table| table.borrow_mut().release_qos0());
         }
     }
 }

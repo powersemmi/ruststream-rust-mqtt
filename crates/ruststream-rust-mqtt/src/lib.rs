@@ -125,6 +125,7 @@ ruststream::if_heap_variant! {
     );
 }
 
+mod drops;
 #[cfg(feature = "embassy")]
 mod embassy;
 mod endpoint;

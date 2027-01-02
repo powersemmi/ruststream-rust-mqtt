@@ -14,6 +14,7 @@ use ruststream::HeaderMap;
 use ruststream::diagnostics::warn;
 
 use super::{SUBSCRIPTION_IDENTIFIERS, Session, State, USER_PROPERTIES, acknowledge_unrouted};
+use crate::drops::Drops;
 use crate::heap::error::MqttError;
 use crate::heap::link::{Link, Shared};
 use crate::heap::message::{Acker, Body, MqttMessage};
@@ -35,60 +36,15 @@ enum Fan {
     Owner(u32),
 }
 
-/// The `QoS` 0 deliveries dropped since the session began. The first is reported at once; the
-/// sum when a wait ends, after the first time only once it has doubled, and when the session ends.
-#[derive(Default)]
-pub(super) struct Drops {
-    total: usize,
-    reported: usize,
-}
-
-impl Drops {
-    fn count(&mut self, queue: &Queue) {
-        if self.total == 0 {
-            warn!(
-                target: "ruststream::rust_mqtt",
-                filter = %queue.filter(),
-                size = queue.capacity(),
-                "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped; `.buffer(..)` of the subscription sets how many it holds"
-            );
-        }
-        self.total = self.total.saturating_add(1);
-    }
-
-    /// The sum to report at the end of a wait, if it is due.
-    pub(super) fn due(&mut self) -> Option<usize> {
-        let due = self.total > 0 && self.total >= self.reported.saturating_mul(2);
-        due.then(|| {
-            self.reported = self.total;
-            self.total
-        })
-    }
-
-    /// The sum to report at the end of the session, if the last report fell short of it.
-    fn rest(&mut self) -> Option<usize> {
-        let rest = self.total > self.reported;
-        rest.then(|| {
-            self.reported = self.total;
-            self.total
-        })
-    }
-
-    pub(super) fn report(sum: Option<usize>) {
-        if let Some(dropped) = sum {
-            warn!(
-                target: "ruststream::rust_mqtt",
-                dropped,
-                "the MQTT runner has dropped QoS 0 deliveries while it waited for the server, since the session began"
-            );
-        }
-    }
-}
-
-impl Drop for Drops {
-    fn drop(&mut self) {
-        let rest = self.rest();
-        Self::report(rest);
+/// Counts a delivery dropped because `queue` is full, and says so at the first of the session.
+fn dropped(drops: &mut Drops, queue: &Queue) {
+    if drops.count() {
+        warn!(
+            target: "ruststream::rust_mqtt",
+            filter = %queue.filter(),
+            size = queue.capacity(),
+            "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped; `.buffer(..)` of the subscription sets how many it holds"
+        );
     }
 }
 
@@ -300,7 +256,7 @@ fn place(state: &mut State<'_>, queue: &Shared<Queue>, message: MqttMessage, fan
     };
     state.held_back = true;
     if message.qos() == Qos::AtMostOnce && state.awaited() {
-        state.drops.count(queue);
+        dropped(&mut state.drops, queue);
     } else {
         state.parked.push(Parked {
             message,
@@ -359,7 +315,7 @@ mod tests {
             pending: Vec::new(),
             parked: Vec::new(),
             waiting: None,
-            drops: Drops::default(),
+            drops: Drops::new(),
             stopping: false,
             held_back: false,
             fans: 0,
@@ -454,25 +410,10 @@ mod tests {
         let (mut state, queue) = (state(), queue("a"));
         place(&mut state, &queue, delivery("1", Qos::AtMostOnce), None);
         place(&mut state, &queue, delivery("2", Qos::AtMostOnce), None);
-        assert_eq!((state.parked.len(), state.drops.total), (1, 0));
+        assert_eq!((state.parked.len(), state.drops.total()), (1, 0));
         let link = Link::new(MqttConfig::new("mqtt://127.0.0.1:1"));
         state.waiting = Some(HeldPublish::take(&link, 0));
         place(&mut state, &queue, delivery("3", Qos::AtMostOnce), None);
-        assert_eq!((state.parked.len(), state.drops.total), (1, 1));
-    }
-
-    #[test]
-    fn the_sum_of_dropped_deliveries_is_reported_again_once_it_has_doubled() {
-        let queue = queue("a");
-        let mut drops = Drops::default();
-        assert_eq!(drops.due(), None);
-        let mut reports = Vec::new();
-        for _ in 0..10 {
-            drops.count(&queue);
-            reports.extend(drops.due());
-        }
-        assert_eq!(reports, [1, 2, 4, 8]);
-        assert_eq!(drops.rest(), Some(10));
-        assert_eq!(drops.rest(), None);
+        assert_eq!((state.parked.len(), state.drops.total()), (1, 1));
     }
 }
