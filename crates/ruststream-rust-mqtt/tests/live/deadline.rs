@@ -2,6 +2,7 @@
 //! what it waited for. The server is written out packet by packet, and names a keep-alive of one
 //! second, which is the limit.
 
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::io::{self, Write};
 use std::net::TcpStream as Socket;
@@ -14,16 +15,19 @@ use embedded_io_adapters::tokio_1::FromTokio;
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write as AsyncWrite};
 use ruststream::runtime::Control;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, PublishError, PublishExt};
-use ruststream::{Broker, ConnectedBroker, Deserialized, SubscriptionSource, subscriber};
+use ruststream::{
+    Broker, ConnectedBroker, Deserialized, IncomingMessage, SubscriptionSource, subscriber,
+};
 use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttError, MqttPublish, MqttPublisher, MqttTopic,
     Network, Qos,
 };
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::support::{
-    Frame, WAIT, connack, connect, delivery, live_broker, open, publisher_of, read_packet,
+    Frame, WAIT, connack, connect, delivery, live_broker, next, open, publisher_of, read_packet,
     scripted, unique_client_id,
 };
 
@@ -266,6 +270,59 @@ async fn each_acknowledgement_starts_the_wait_anew_and_pings_go_on() {
         .expect("room comes in time");
     assert_eq!(heard.recv_timeout(WAIT), Ok(PINGREQ));
     connected.shutdown().await.expect("the broker ends");
+}
+
+/// A `QoS` 1 PUBLISH to "t" naming subscription identifier 1, its packet identifier its payload.
+fn numbered(number: u8) -> [u8; 11] {
+    [0x32, 9, 0, 1, b't', 0, number, 2, 0x0B, 1, number]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_set_aside_moves_while_a_publish_is_held() {
+    let (said, held) = oneshot::channel();
+    let (release, released) = channel::<()>();
+    let url = scripted(move |stream| {
+        greet(stream, 60, 1)?;
+        grant(stream)?;
+        let first = identifier(&next_publish(stream)?);
+        // The queue holds one: the second is set aside.
+        stream.write_all(&numbered(1))?;
+        stream.write_all(&numbered(2))?;
+        // A PUBREL for an identifier nobody knows. With a delivery set aside the client reads
+        // only while its publish is held, so its PUBCOMP says the publish is held.
+        stream.write_all(&[0x62, 2, 0, 99])?;
+        assert_eq!(read_packet(stream)?.0, 0x70);
+        let _ = said.send(());
+        let _ = released.recv_timeout(WAIT);
+        stream.write_all(&[0x40, 2, first[0], first[1]])?;
+        next_publish(stream)?;
+        drain(stream);
+        Ok(())
+    });
+    let connected = connect(live_broker(&url)).await;
+    let mut subscriber = timeout(
+        WAIT,
+        MqttTopic::new("t")
+            .qos(Qos::AtLeastOnce)
+            .buffer(NonZeroUsize::MIN)
+            .subscribe(&connected),
+    )
+    .await
+    .expect("the subscription is answered in time")
+    .expect("the subscription opens");
+    let publisher = publisher_of(&connected, MqttPublish::default()).await;
+    send(&publisher, b"first").await.expect("there is room");
+    let (second, ()) = tokio::join!(send(&publisher, b"second"), async {
+        timeout(WAIT, held)
+            .await
+            .expect("the publish is held in time")
+            .expect("the server is there");
+        for number in [1, 2] {
+            assert_eq!(next(&mut subscriber).await.payload(), [number]);
+        }
+        let _ = release.send(());
+    });
+    second.expect("room comes");
 }
 
 /// A network whose writes fail once `broken` is set.

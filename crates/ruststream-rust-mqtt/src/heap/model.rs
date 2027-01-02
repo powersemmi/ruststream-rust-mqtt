@@ -60,29 +60,33 @@ impl<const AFTER_COPIES: bool> Runner for Heap<AFTER_COPIES> {
         }
     }
 
+    fn settle(_: &Config, _: &mut State) {}
+
     /// Every set-aside delivery moves once its queue has room, unless an older one of its
-    /// subscription or a copy of its own packet is still aside.
-    fn settle(config: &Config, state: &mut State) {
-        // The runner moves nothing while it is inside a publish.
-        if state.handlers.iter().any(|h| h.blocked) {
-            return;
-        }
+    /// subscription or a copy of its own packet is still aside. The runner gets to it in its own
+    /// time: a handler takes from a queue while the runner may be in the middle of a read.
+    fn steps(
+        config: &Config,
+        state: &State,
+        out: &mut Vec<(Step, State)>,
+    ) -> Result<(), &'static str> {
+        let mut next = state.clone();
         let mut at = 0;
-        while at < state.parked.len() {
-            let msg = state.parked[at];
-            let ahead = &state.parked[..at];
+        while at < next.parked.len() {
+            let msg = next.parked[at];
+            let ahead = &next.parked[..at];
             let waits = ahead.iter().any(|m| m.sub == msg.sub)
                 || (msg.fan && ahead.iter().any(|m| !m.owner));
-            if waits || state.queues[usize::from(msg.sub)].len() >= usize::from(config.buffers) {
+            if waits || next.queues[usize::from(msg.sub)].len() >= usize::from(config.buffers) {
                 at += 1;
             } else {
-                state.parked.remove(at);
-                state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
+                next.parked.remove(at);
+                next.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
             }
         }
-    }
-
-    fn steps(_: &Config, _: &State, _: &mut Vec<(Step, State)>) -> Result<(), &'static str> {
+        if next.parked.len() < state.parked.len() {
+            out.push((Step::Unpark, next));
+        }
         Ok(())
     }
 }

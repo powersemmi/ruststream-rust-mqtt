@@ -47,7 +47,7 @@ use rust_mqtt::types::{
 use ruststream::diagnostics::warn;
 
 use self::delivery::{Drops, Parked, deliver, poll_room, release_held, unpark};
-use self::publish::publish_staged;
+use self::publish::{HeldPublish, try_publish};
 use crate::heap::error::MqttError;
 use crate::heap::link::{Command, Link, Phase, Shared, SubscribeRequest};
 use crate::heap::message::MqttMessage;
@@ -236,8 +236,9 @@ struct State<'net> {
     /// Deliveries routed to a full queue, oldest first. Unless an answer is awaited, the runner
     /// reads nothing more until they are in.
     parked: Vec<Parked>,
-    /// A publish is waiting for the server to free a place for it.
-    publishing: bool,
+    /// The publish taken from its slot and not answered yet: between two turns of the loop, one
+    /// the server's receive maximum holds back.
+    waiting: Option<HeldPublish>,
     /// The `QoS` 0 deliveries dropped since the session began.
     drops: Drops,
     /// The delivery just routed found a full queue.
@@ -273,11 +274,20 @@ impl State<'_> {
         Poll::Pending
     }
 
-    /// What the session waits for besides packets and commands: an overdue SUBACK, or room for
-    /// a delivery set aside.
-    fn poll_due(&mut self, cx: &mut Context<'_>) -> Poll<Due> {
+    /// What the session waits for besides packets and commands: an overdue SUBACK, the overdue
+    /// acknowledgement a held publish needs, or room for a delivery set aside.
+    fn poll_due<Deadline: Future<Output = ()>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        unacknowledged: Pin<&mut Option<Deadline>>,
+    ) -> Poll<Due> {
         if let Poll::Ready(at) = self.poll_overdue(cx) {
             return Poll::Ready(Due::Overdue(at));
+        }
+        if let Some(deadline) = unacknowledged.as_pin_mut()
+            && deadline.poll(cx).is_ready()
+        {
+            return Poll::Ready(Due::Unacknowledged);
         }
         if !self.parked.is_empty() && poll_room(&self.parked, cx).is_ready() {
             return Poll::Ready(Due::Room);
@@ -309,7 +319,7 @@ impl State<'_> {
 
     /// Whether somebody waits for an answer that only a read can bring.
     const fn awaited(&self) -> bool {
-        self.publishing || !self.pending.is_empty()
+        self.waiting.is_some() || !self.pending.is_empty()
     }
 
     /// Closes the count of dropped deliveries once no answer is awaited.
@@ -331,13 +341,20 @@ async fn serve<N: Network, Stream: Read + Write>(
     let mut state = State {
         pending: Vec::with_capacity(SUBSCRIBE_MAXIMUM),
         parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),
-        publishing: false,
+        waiting: None,
         drops: Drops::default(),
         held_back: false,
         fans: 0,
         held: Vec::new(),
     };
     let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
+    // No shutdown is served while a publish is held, so a failure is what ends the session then.
+    if let Err(error) = &ended
+        && let Some(publish) = state.waiting.take()
+    {
+        publish.refuse(link, error);
+        state.end_wait();
+    }
     report_unacknowledged(client);
     state.refuse_pending(ended.as_ref().err());
     ended
@@ -371,11 +388,16 @@ fn report_unacknowledged<Stream: Read + Write>(client: &Session<Stream>) {
 enum Due {
     /// The SUBACK of this pending SUBSCRIBE is overdue.
     Overdue(usize),
+    /// The acknowledgement that frees a place for the held publish is overdue.
+    Unacknowledged,
     /// A delivery set aside has room in its queue.
     Room,
 }
 
 /// Serves packets, commands and timers until a shutdown or a failure.
+///
+/// A publish the server's receive maximum holds back waits in `state`: the commands behind it are
+/// not served, and each acknowledgement that frees a place tries it again.
 async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
@@ -384,6 +406,8 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
 ) -> Result<(), MqttError> {
     let rearm = || ping_after::<N>(keep_alive);
     let mut ping = pin!(rearm());
+    // Of the held publish: counts from the start of its wait, and anew from every acknowledgement.
+    let mut unacknowledged = pin!(None);
     loop {
         if !state.parked.is_empty() {
             unpark(&mut state.parked);
@@ -396,49 +420,68 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
                 pending().await
             }
         };
+        let serving = state.waiting.is_none();
+        let next_command = async {
+            if serving {
+                link.commands.receive().await
+            } else {
+                pending().await
+            }
+        };
         // The deadlines come first: a socket that always has a packet must not outlast them.
         match select4(
-            poll_fn(|cx| state.poll_due(cx)),
+            poll_fn(|cx| state.poll_due(cx, unacknowledged.as_mut())),
             next_header,
-            link.commands.receive(),
+            next_command,
             ping.as_mut(),
         )
         .await
         {
             // The next turn moves what has room now.
-            Either4::First(Due::Room) => {}
+            Either4::First(Due::Room) => continue,
             Either4::First(Due::Overdue(at)) => return Err(state.give_up(at, keep_alive)),
+            Either4::First(Due::Unacknowledged) => {
+                return Err(MqttError::NoAnswer {
+                    awaited: "acknowledgement of an earlier publish".to_string(),
+                    waited: keep_alive,
+                });
+            }
             Either4::Second(header) => {
                 let header = header.map_err(lost)?;
                 let event = client.poll_body(header).await.map_err(lost)?;
-                on_event(link, client, state, event).await?;
+                // Only an acknowledgement that frees a place is a reason to try again.
+                if !on_event(link, client, state, event).await? || serving {
+                    continue;
+                }
             }
-            // A publish may be held back and write nothing, so it restarts the timer itself.
             Either4::Third(Command::Publish(index)) => {
-                publish_staged::<N, _, _>(
-                    link,
-                    client,
-                    state,
-                    index,
-                    keep_alive,
-                    ping.as_mut(),
-                    &rearm,
-                )
-                .await?;
+                state.waiting = Some(HeldPublish::take(link, index));
             }
             Either4::Third(Command::Ack { packet, qos }) => {
                 ping.set(rearm());
                 acknowledge(client, qos, packet).await?;
+                continue;
             }
             Either4::Third(Command::Subscribe(request)) => {
                 ping.set(rearm());
                 subscribe::<N, _>(link, client, state, keep_alive, request).await?;
+                continue;
             }
             Either4::Third(Command::Shutdown) => return Ok(()),
             Either4::Fourth(()) => {
                 client.ping().await.map_err(lost)?;
                 ping.set(rearm());
+                continue;
             }
+        }
+        // A publish may be held back and write nothing, so only a written one restarts the timer.
+        if try_publish(link, client, state).await? {
+            ping.set(rearm());
+        }
+        let held = state.waiting.is_some();
+        unacknowledged.set((held && !keep_alive.is_zero()).then(|| N::sleep(keep_alive)));
+        if !serving && !held {
+            state.end_wait();
         }
     }
 }
@@ -457,13 +500,13 @@ fn lost<const N: usize>(error: ClientError<'_, N>) -> MqttError {
     MqttError::Connection(format!("{error:?}"))
 }
 
-/// Answers one packet from the server.
+/// Answers one packet from the server. Returns whether it acknowledges a publish of this client.
 async fn on_event<Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
     state: &mut State<'_>,
     event: Event<'static, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>,
-) -> Result<(), MqttError> {
+) -> Result<bool, MqttError> {
     match event {
         Event::Publish(publish) => {
             deliver(link, client, state, publish).await?;
@@ -504,15 +547,15 @@ async fn on_event<Stream: Read + Write>(
         Event::Duplicate(_)
         | Event::Pingresp
         | Event::Unsuback(_)
-        | Event::PublishRejected(_)
         | Event::PublishAborted(_)
-        | Event::PublishAcknowledged(_)
-        | Event::PublishReceived(_)
-        | Event::PublishComplete(_)
         | Event::Ignored
         | Event::Auth(_) => {}
+        Event::PublishRejected(_)
+        | Event::PublishAcknowledged(_)
+        | Event::PublishReceived(_)
+        | Event::PublishComplete(_) => return Ok(true),
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Acknowledges a delivery no subscription takes, so the server's window does not shrink by it.

@@ -185,6 +185,8 @@ pub(crate) enum Step {
     },
     Copy,
     Drop(Msg),
+    /// Heap variant: the runner moves what it had set aside and now has room for.
+    Unpark,
     /// The server's queue to the client was full: an answer never comes.
     LoseAnswer,
     /// The awaited answer is overdue: the session ends.

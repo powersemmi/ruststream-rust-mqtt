@@ -1,127 +1,83 @@
-//! Sending a handle's publish: the wait while the server's receive maximum holds it back, its
-//! deadline, and the PUBLISH the client writes.
+//! Sending a handle's publish: the PUBLISH the client writes, and the publish that waits while
+//! the server's receive maximum holds it back.
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::future::poll_fn;
 use core::mem;
-use core::pin::{Pin, pin};
-use core::task::Poll;
-use core::time::Duration;
 
-use embassy_futures::select::{Either3, select3};
 use embedded_io_async::{Read, Write};
 use rust_mqtt::client::MqttError as ClientError;
-use rust_mqtt::client::event::Event;
 use rust_mqtt::client::options::{PublicationOptions, TopicReference};
 use rust_mqtt::types::{MqttBinary, MqttString, MqttStringPair, TopicName};
 
-use super::{SUBSCRIPTION_IDENTIFIERS, Session, State, USER_PROPERTIES, lost, on_event};
+use super::{Session, State, USER_PROPERTIES, lost};
 use crate::heap::error::MqttError;
 use crate::heap::link::{Link, Shared, Staged};
-use crate::network::Network;
 use crate::topic::is_mqtt_text;
 
-/// Sends the publish staged in slot `index` and answers it. While the server's receive maximum
-/// holds it back the runner reads, pings and watches the deadlines here.
-pub(super) async fn publish_staged<N: Network, Stream: Read + Write, Ping: Future<Output = ()>>(
+/// A publish taken from its slot and not yet answered. One the server's receive maximum holds back
+/// waits in the session's state, and no command is served until it is answered.
+pub(super) struct HeldPublish {
+    index: usize,
+    /// The slot's buffers, moved out for the send and back with the answer, so they keep their
+    /// capacity.
+    staged: Staged,
+}
+
+impl HeldPublish {
+    /// The publish staged in slot `index`.
+    pub(super) fn take(link: &Link, index: usize) -> Self {
+        let staged = link.slots[index]
+            .staged
+            .lock(|staged| mem::take(&mut *staged.borrow_mut()));
+        Self { index, staged }
+    }
+
+    fn answer(self, link: &Link, answer: Result<(), MqttError>) {
+        let slot = &link.slots[self.index];
+        slot.staged.lock(|slot| *slot.borrow_mut() = self.staged);
+        slot.done.signal(answer);
+    }
+
+    /// Answers a publish the session ended under: nothing of it was written.
+    pub(super) fn refuse(self, link: &Link, ended: &MqttError) {
+        let refused = MqttError::NotSent {
+            topic: self.staged.topic.clone(),
+            reason: ended.to_string(),
+        };
+        self.answer(link, Err(refused));
+    }
+}
+
+/// Sends the publish in `state` and answers it, or leaves it there while the server's receive
+/// maximum is full. Returns whether the PUBLISH was written.
+pub(super) async fn try_publish<Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
     state: &mut State<'_>,
-    index: usize,
-    keep_alive: Duration,
-    mut ping: Pin<&mut Ping>,
-    rearm: &impl Fn() -> Ping,
-) -> Result<(), MqttError> {
-    let slot = &link.slots[index];
-    // The staged buffers move out for the send and back after it, so they keep their capacity.
-    let staged = slot
-        .staged
-        .lock(|staged| mem::take(&mut *staged.borrow_mut()));
-    // Counts from the start of the wait, and anew from every acknowledgement.
-    let mut deadline = pin!(None);
-    let (answer, ended) = loop {
-        match send(client, &staged).await {
-            // The server's receive maximum is full: the runner reads acknowledgements until it
-            // frees a place, then sends.
-            Err(Refusal::Quota) => {
-                if !state.publishing && !keep_alive.is_zero() {
-                    deadline.set(Some(N::sleep(keep_alive)));
-                }
-                state.publishing = true;
-                let overdue = poll_fn(|cx| {
-                    if let Poll::Ready(at) = state.poll_overdue(cx) {
-                        return Poll::Ready(Some(at));
-                    }
-                    deadline
-                        .as_mut()
-                        .as_pin_mut()
-                        .map_or(Poll::Pending, |deadline| deadline.poll(cx).map(|()| None))
-                });
-                let failed = match select3(overdue, ping.as_mut(), client.poll_header()).await {
-                    Either3::First(Some(at)) => Err(state.give_up(at, keep_alive)),
-                    Either3::First(None) => Err(MqttError::NoAnswer {
-                        awaited: "acknowledgement of an earlier publish".to_string(),
-                        waited: keep_alive,
-                    }),
-                    Either3::Second(()) => {
-                        ping.set(rearm());
-                        client.ping().await.map_err(lost)
-                    }
-                    Either3::Third(header) => match header.map_err(lost) {
-                        Ok(header) => match client.poll_body(header).await.map_err(lost) {
-                            Ok(event) => {
-                                if frees_a_place(&event) && !keep_alive.is_zero() {
-                                    deadline.set(Some(N::sleep(keep_alive)));
-                                }
-                                on_event(link, client, state, event).await
-                            }
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
-                    },
-                };
-                // Nothing of this publish was written.
-                if let Err(error) = failed {
-                    let refused = MqttError::NotSent {
-                        topic: staged.topic.clone(),
-                        reason: error.to_string(),
-                    };
-                    break (Err(refused), Err(error));
-                }
-            }
-            Err(Refusal::Message(error)) => break (Err(error), Ok(())),
-            Err(Refusal::Write(failure)) => {
-                let unknown = MqttError::Connection(format!(
-                    "the publish to {:?} was being written, so whether the server has it is \
-                     unknown: {failure}",
-                    staged.topic
-                ));
-                break (Err(unknown), Err(MqttError::Connection(failure)));
-            }
-            Err(Refusal::Session(error)) => break (Err(error.clone()), Err(error)),
-            Ok(()) => {
-                ping.set(rearm());
-                break (Ok(()), Ok(()));
-            }
-        }
+) -> Result<bool, MqttError> {
+    // It is sent from where it waits: the buffers' handles are not moved for a try.
+    let Some(publish) = &state.waiting else {
+        return Ok(false);
     };
-    state.publishing = false;
-    state.end_wait();
-    slot.staged.lock(|slot| *slot.borrow_mut() = staged);
-    slot.done.signal(answer);
+    let (answer, ended) = match send(client, &publish.staged).await {
+        Err(Refusal::Quota) => return Ok(false),
+        Ok(()) => (Ok(()), Ok(true)),
+        Err(Refusal::Message(error)) => (Err(error), Ok(false)),
+        Err(Refusal::Write(failure)) => {
+            let unknown = MqttError::Connection(format!(
+                "the publish to {:?} was being written, so whether the server has it is \
+                 unknown: {failure}",
+                publish.staged.topic
+            ));
+            (Err(unknown), Err(MqttError::Connection(failure)))
+        }
+        Err(Refusal::Session(error)) => (Err(error.clone()), Err(error)),
+    };
+    if let Some(publish) = state.waiting.take() {
+        publish.answer(link, answer);
+    }
     ended
-}
-
-/// Whether a packet acknowledges a publish of this client.
-const fn frees_a_place(event: &Event<'_, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>) -> bool {
-    matches!(
-        event,
-        Event::PublishAcknowledged(_)
-            | Event::PublishReceived(_)
-            | Event::PublishComplete(_)
-            | Event::PublishRejected(_)
-    )
 }
 
 /// Why a send did not go out.

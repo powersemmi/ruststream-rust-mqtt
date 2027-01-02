@@ -373,13 +373,15 @@ fn headers_of(
 mod tests {
     use ruststream::IncomingMessage;
 
+    use super::super::publish::HeldPublish;
     use super::*;
+    use crate::heap::config::MqttConfig;
 
     fn state() -> State<'static> {
         State {
             pending: Vec::new(),
             parked: Vec::new(),
-            publishing: false,
+            waiting: None,
             drops: Drops::default(),
             held_back: false,
             fans: 0,
@@ -476,7 +478,8 @@ mod tests {
         place(&mut state, &queue, delivery("1", Qos::AtMostOnce), None);
         place(&mut state, &queue, delivery("2", Qos::AtMostOnce), None);
         assert_eq!((state.parked.len(), state.drops.total), (1, 0));
-        state.publishing = true;
+        let link = Link::new(MqttConfig::new("mqtt://127.0.0.1:1"));
+        state.waiting = Some(HeldPublish::take(&link, 0));
         place(&mut state, &queue, delivery("3", Qos::AtMostOnce), None);
         assert_eq!((state.parked.len(), state.drops.total), (1, 1));
     }
