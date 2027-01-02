@@ -391,6 +391,8 @@ impl<const MESSAGES: usize, const PACKET: usize> Subscription<MESSAGES, PACKET> 
 
     /// Whether a delivery reaches this entry: the server names the subscriptions it sent it for
     /// by their identifiers, and one that names none reaches every filter its topic matches.
+    // Inlined into `reach`, which asks it of every entry for every delivery.
+    #[inline(always)]
     fn takes(&self, identifiers: &[u32], topic: &str) -> bool {
         self.is_open()
             && if identifiers.is_empty() {
