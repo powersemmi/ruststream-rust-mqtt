@@ -65,7 +65,7 @@ flowchart LR
     subgraph link["共享链路"]
         commands["命令 (32)"]
         slots["暂存槽位 (8)"]
-        queues["投递队列 (每个 16)"]
+        queues["投递队列 (默认每个 16)"]
     end
     runner["MqttRunner"]
     server[("MQTT 服务器")]
@@ -84,7 +84,7 @@ Runner 是唯一接触客户端的代码。
 它服务一个循环：来自服务器的报文、来自句柄的命令和 keep-alive 定时器。
 这三者各自是一个不等待其他两者就能完成的步骤，因此处理器的确认不会排在一次读取之后。
 
-每个订阅有一个容量为 16 的投递队列。
+每个订阅有一个容量为 16 的投递队列，描述符上的 [`.buffer(..)`](../components/subscriptions/buffer.md) 可以设置其他容量。
 队列满时，runner 停止读取连接，直到处理器取走一条。
 这就是本 crate 的流量控制。
 

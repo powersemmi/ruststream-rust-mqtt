@@ -26,7 +26,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{Bytes, HeaderMap, OutgoingMessage, RawMessage};
 
-use crate::heap::broker::{Backend, ConnectedMqttBroker, DELIVERIES_PER_SUBSCRIPTION, MqttBroker};
+use crate::heap::broker::{Backend, ConnectedMqttBroker, MqttBroker};
 use crate::heap::error::MqttError;
 use crate::heap::link::{RawLock, Shared};
 use crate::heap::message::{Acker, Body, MqttMessage};
@@ -114,7 +114,7 @@ impl Bus {
     /// Opens a subscription and hands it the retained messages its filter matches.
     pub(crate) fn subscribe(self: &Shared<Self>, filter: &MqttFilter) -> MqttSubscriber {
         let wire_filter = filter.wire_filter();
-        let queue = Shared::new(Queue::new(&wire_filter, DELIVERIES_PER_SUBSCRIPTION));
+        let queue = Shared::new(Queue::new(&wire_filter, filter.buffer_size().get()));
         let qos = filter.qos_value();
         let (joined, retained) = self.server.lock(|server| {
             let mut server = server.borrow_mut();
@@ -232,8 +232,9 @@ impl Bus {
             // A server stops sending to a client whose window is full; the test outran the
             // capacity its handlers drain, which is a test to fix rather than a message to lose.
             panic!(
-                "the in-process MQTT subscription holds {DELIVERIES_PER_SUBSCRIPTION} deliveries \
-                 and refused the one to {:?}: settle the deliveries before publishing more",
+                "the in-process MQTT subscription holds {} deliveries and refused the one to \
+                 {:?}: settle the deliveries before publishing more",
+                queue.capacity(),
                 refused.topic()
             );
         }
@@ -333,6 +334,7 @@ impl ConnectedMqttBroker {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use core::pin::pin;
     use core::task::Poll;
 
@@ -340,7 +342,7 @@ mod tests {
     use ruststream::runtime::PublishExt;
     use ruststream::{
         AckError, ConnectedBroker, IncomingMessage, Outgoing, PublishPolicy, Serialized, Settle,
-        Subscriber, SubscriptionSource,
+        Subscriber, SubscriptionSource, nonzero,
     };
 
     use super::*;
@@ -501,6 +503,26 @@ mod tests {
                 next(&mut all).await,
                 Some((b"shut".to_vec(), Qos::AtMostOnce))
             );
+        });
+    }
+
+    #[test]
+    fn a_subscription_holds_as_many_retained_messages_as_its_buffer() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let retained = publisher(&connected, MqttPublish::default().retain(true)).await;
+            for index in 0..20 {
+                send(&retained, &format!("config/{index}"), b"set").await;
+            }
+
+            let mut settings = MqttFilter::new("config/+")
+                .buffer(nonzero!(20))
+                .subscribe(&connected)
+                .await
+                .expect("the subscription opens");
+            for _ in 0..20 {
+                assert!(next(&mut settings).await.is_some());
+            }
         });
     }
 

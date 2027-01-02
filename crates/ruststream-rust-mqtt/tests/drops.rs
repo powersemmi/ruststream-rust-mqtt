@@ -60,7 +60,7 @@ async fn a_wait_that_drops_says_so_once_and_sums_up() {
     assert!((16..=17).contains(&arrived), "{arrived}");
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
-        lines[0].contains("drops/+") && lines[0].contains("16"),
+        lines[0].contains("drops/+") && lines[0].contains("16") && lines[0].contains(".buffer"),
         "{lines:?}"
     );
     assert!(

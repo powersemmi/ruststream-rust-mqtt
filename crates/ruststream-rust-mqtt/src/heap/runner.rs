@@ -289,7 +289,7 @@ impl Drops {
                 target: "ruststream::rust_mqtt",
                 filter = %queue.filter(),
                 size = queue.capacity(),
-                "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped"
+                "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped; `.buffer(..)` of the subscription sets how many it holds"
             );
         }
         self.total = self.total.saturating_add(1);

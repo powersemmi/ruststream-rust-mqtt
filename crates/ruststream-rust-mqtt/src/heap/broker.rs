@@ -21,10 +21,6 @@ use crate::heap::runner::MqttRunner;
 use crate::heap::source::{MqttFilter, MqttTopic};
 use crate::heap::subscriber::{Detach, MqttSubscriber};
 
-/// How many deliveries one subscription holds, waiting for its handler, before the runner stops
-/// reading the connection until the handler takes one.
-pub(crate) const DELIVERIES_PER_SUBSCRIPTION: usize = 16;
-
 /// An MQTT 5 broker over the rust-mqtt client.
 ///
 /// [`new`](Self::new) builds it with the [`MqttRunner`] that owns its connection: the runner
@@ -205,7 +201,7 @@ async fn open_on_wire(
         return Err(MqttError::NotConnected);
     }
     let wire_filter = filter.wire_filter();
-    let queue = Shared::new(Queue::new(&wire_filter, DELIVERIES_PER_SUBSCRIPTION));
+    let queue = Shared::new(Queue::new(&wire_filter, filter.buffer_size().get()));
     // The route is in place before the server is asked, so a retained message it sends right
     // after its answer finds the queue.
     let joined = link.routes.lock(|routes| {

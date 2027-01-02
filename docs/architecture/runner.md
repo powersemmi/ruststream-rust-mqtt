@@ -65,7 +65,7 @@ flowchart LR
     subgraph link["shared link"]
         commands["commands (32)"]
         slots["staging slots (8)"]
-        queues["delivery queues (16 each)"]
+        queues["delivery queues (16 each by default)"]
     end
     runner["MqttRunner"]
     server[("MQTT server")]
@@ -84,7 +84,7 @@ The runner is the only code that touches the client.
 It serves one loop: packets from the server, commands from the handles and the keep-alive timer.
 Each of the three is a step that completes without waiting for the others, so the acknowledgement of a handler never waits behind a read.
 
-A subscription has a queue of 16 deliveries.
+A subscription has a queue of 16 deliveries, and [`.buffer(..)`](../components/subscriptions/buffer.md) on its descriptor sets another size.
 When a queue is full, the runner stops reading the connection until the handler takes one.
 That is the flow control of the crate.
 

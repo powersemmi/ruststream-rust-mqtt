@@ -129,6 +129,15 @@ path = "examples/manual/mqtt_subscriptions_topic.rs"
 required-features = ["testing"]
 
 [[example]]
+name = "mqtt_subscriptions_buffer"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_mqtt_subscriptions_buffer"
+path = "examples/manual/mqtt_subscriptions_buffer.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "mqtt_subscriptions_filter"
 required-features = ["testing"]
 

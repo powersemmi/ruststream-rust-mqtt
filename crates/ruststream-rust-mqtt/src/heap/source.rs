@@ -12,6 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt;
 use core::future::{Future, ready};
+use core::num::NonZeroUsize;
 
 use ruststream::{
     AddressedCopies, FromName, NamedCopies, RedeliveryAddress, RedeliveryAddressed,
@@ -35,6 +36,8 @@ fn validate_share_group(group: Option<&String>) -> Result<(), MqttError> {
     }
     Ok(())
 }
+
+const DELIVERIES_PER_SUBSCRIPTION: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// A subscription descriptor for one MQTT topic filter, wildcards included.
 ///
@@ -73,6 +76,7 @@ pub struct MqttFilter {
     filter: String,
     qos: Qos,
     shared: Option<String>,
+    buffer: NonZeroUsize,
 }
 
 impl MqttFilter {
@@ -82,6 +86,7 @@ impl MqttFilter {
             filter: filter.into(),
             qos: Qos::default(),
             shared: None,
+            buffer: DELIVERIES_PER_SUBSCRIPTION,
         }
     }
 
@@ -97,6 +102,49 @@ impl MqttFilter {
     pub fn shared(mut self, group: impl Into<String>) -> Self {
         self.shared = Some(group.into());
         self
+    }
+
+    /// Sets how many deliveries the subscription holds while its handler has not taken them.
+    /// Defaults to 16. The room for them is taken when the subscription opens.
+    ///
+    /// A full queue holds back the reading of the connection. While the server's answer is
+    /// awaited, which is the case while the app opens its later subscriptions, the reading goes
+    /// on: a `QoS` 0 delivery that does not fit is then dropped and logged. A subscription that
+    /// receives retained messages at `QoS` 0 needs a place for each of them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts};
+    /// use ruststream::{Deserialized, nonzero, subscriber};
+    /// use ruststream_rust_mqtt::{MqttBroker, MqttFilter, Qos};
+    ///
+    /// #[derive(Deserialized)]
+    /// struct Setting<'a>(&'a [u8]);
+    ///
+    /// /// The device keeps twenty settings retained on the server, and reads them all as it
+    /// /// starts.
+    /// #[subscriber(MqttFilter::new("valve-7/config/+").qos(Qos::AtMostOnce).buffer(nonzero!(20)))]
+    /// async fn configure(setting: &Setting<'_>) -> HandlerOutcome {
+    ///     let _ = setting.0;
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app(runtime = embassy)]
+    /// pub fn app(broker: MqttBroker) -> EmbeddedApp<impl Mounts> {
+    ///     EmbeddedApp::new().with_broker(broker, |b| b.include(configure))
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub const fn buffer(mut self, deliveries: NonZeroUsize) -> Self {
+        self.buffer = deliveries;
+        self
+    }
+
+    pub(crate) const fn buffer_size(&self) -> NonZeroUsize {
+        self.buffer
     }
 
     /// The topic filter, without the share group.
@@ -182,6 +230,7 @@ impl fmt::Debug for MqttTopic {
             .field("topic", &self.0.filter)
             .field("qos", &self.0.qos)
             .field("shared", &self.0.shared)
+            .field("buffer", &self.0.buffer)
             .finish()
     }
 }
@@ -204,6 +253,39 @@ impl MqttTopic {
     /// member of the group.
     pub fn shared(mut self, group: impl Into<String>) -> Self {
         self.0 = self.0.shared(group);
+        self
+    }
+
+    /// Sets how many deliveries the subscription holds while its handler has not taken them, as
+    /// [`MqttFilter::buffer`] does. Defaults to 16.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts};
+    /// use ruststream::{Deserialized, nonzero, subscriber};
+    /// use ruststream_rust_mqtt::{MqttBroker, MqttTopic, Qos};
+    ///
+    /// #[derive(Deserialized)]
+    /// struct Command<'a>(&'a [u8]);
+    ///
+    /// /// Commands arrive in bursts of up to a hundred while the valve moves.
+    /// #[subscriber(MqttTopic::new("valves/v1/set").qos(Qos::AtMostOnce).buffer(nonzero!(100)))]
+    /// async fn set(command: &Command<'_>) -> HandlerOutcome {
+    ///     let _ = command.0;
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app(runtime = embassy)]
+    /// pub fn app(broker: MqttBroker) -> EmbeddedApp<impl Mounts> {
+    ///     EmbeddedApp::new().with_broker(broker, |b| b.include(set))
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub const fn buffer(mut self, deliveries: NonZeroUsize) -> Self {
+        self.0.buffer = deliveries;
         self
     }
 

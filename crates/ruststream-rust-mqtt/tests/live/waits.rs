@@ -7,12 +7,16 @@
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use ruststream::{AckError, ConnectedBroker, IncomingMessage, Settle, SubscriptionSource};
-use ruststream_rust_mqtt::{ConnectedMqttBroker, MqttFilter, MqttPublish, MqttSubscriber, Qos};
+use ruststream::{AckError, ConnectedBroker, IncomingMessage, Settle, SubscriptionSource, nonzero};
+use ruststream_rust_mqtt::{
+    ConnectedMqttBroker, MqttFilter, MqttPublish, MqttSubscriber, MqttTopic, Qos,
+};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::support::{WAIT, connect, live_broker, next, open, publish, publisher_of, stand, topic};
+use crate::support::{
+    WAIT, connect, live_broker, next, open, publish, publisher_of, scripted_server, stand, topic,
+};
 
 async fn open_filter(connected: &ConnectedMqttBroker, filter: MqttFilter) -> MqttSubscriber {
     timeout(WAIT, filter.subscribe(connected))
@@ -37,6 +41,38 @@ async fn drain_to_end(subscriber: &mut MqttSubscriber) -> Vec<u32> {
             Err(_) => return numbers,
         }
     }
+}
+
+/// Every delivery the server sends before the second SUBACK has a place in a queue of `.buffer`
+/// deliveries, so none is dropped.
+async fn keeps_all_twenty(
+    source: impl SubscriptionSource<ConnectedMqttBroker, Subscriber = MqttSubscriber>,
+) {
+    let url = scripted_server("buffered/a", 20, 0);
+    let receiver = connect(live_broker(&url)).await;
+    let mut first = timeout(WAIT, source.subscribe(&receiver))
+        .await
+        .expect("the subscription opens in time")
+        .expect("the subscription opens");
+    let second = open(&receiver, "command", Qos::AtMostOnce).await;
+    assert_eq!(
+        drain_to_end(&mut first).await,
+        (0..20).collect::<Vec<u32>>()
+    );
+    drop((first, second));
+    receiver.shutdown().await.expect("the receiver ends");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_keeps_as_many_deliveries_as_its_buffer() {
+    let filter = MqttFilter::new("buffered/+").qos(Qos::AtMostOnce);
+    keeps_all_twenty(filter.buffer(nonzero!(20))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_keeps_as_many_deliveries_as_its_buffer() {
+    let topic = MqttTopic::new("buffered/a").qos(Qos::AtMostOnce);
+    keeps_all_twenty(topic.buffer(nonzero!(20))).await;
 }
 
 /// A second subscription opens although the retained messages of the first are more than its
