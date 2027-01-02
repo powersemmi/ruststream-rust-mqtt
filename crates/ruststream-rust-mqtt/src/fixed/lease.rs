@@ -39,6 +39,7 @@ impl<Item: 'static, const N: usize> Pool<Item, N> {
     }
 
     /// A free buffer, or `None` while every one is held.
+    #[inline(always)]
     pub(crate) fn try_take(&'static self) -> Option<Lease<Item, N>> {
         self.free
             .try_receive()

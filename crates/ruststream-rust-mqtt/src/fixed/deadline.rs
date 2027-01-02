@@ -6,8 +6,9 @@
 //! identifier. The runner sends the SUBSCRIBEs of a starting app one after another, so each counts
 //! from its own sending; one sent while another is unanswered counts from the answer to that one.
 
-use core::future::{Future, pending};
+use core::future::{Future, poll_fn};
 use core::pin::Pin;
+use core::task::Poll;
 
 use ruststream::diagnostics::warn;
 
@@ -38,12 +39,15 @@ impl<Key: Copy + PartialEq> Armed<Key> {
     }
 }
 
-/// Completes once the armed `timer` does, and never while none is armed.
-pub(super) async fn elapsed<Timer: Future<Output = ()>>(timer: Pin<&mut Option<Timer>>) {
-    match timer.as_pin_mut() {
-        Some(timer) => timer.await,
-        None => pending().await,
-    }
+/// Completes once the armed `timer` does, and never while none is armed. A future of one branch
+/// and no state of its own: the serving loop polls two of them before every packet.
+pub(super) fn elapsed<Timer: Future<Output = ()>>(
+    mut timer: Pin<&mut Option<Timer>>,
+) -> impl Future<Output = ()> {
+    poll_fn(move |cx| match timer.as_mut().as_pin_mut() {
+        Some(timer) => timer.poll(cx),
+        None => Poll::Pending,
+    })
 }
 
 /// The publishes written and not acknowledged, and how many acknowledgements have come. Their
