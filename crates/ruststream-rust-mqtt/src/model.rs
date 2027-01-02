@@ -50,7 +50,7 @@ pub(crate) enum Packet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Handler {
-    sub: u8,
+    pub(crate) sub: u8,
     /// `true` for each `QoS` 1 delivery the handler holds, and whether it owns the ack.
     pub(crate) held: Vec<(bool, bool)>,
     /// Publishes still to make before it settles.
@@ -86,6 +86,9 @@ pub(crate) struct State {
     /// Acknowledgements the server counts again by subscription: the ones it resends after a
     /// lost connection, before anything new.
     redeliver: Vec<u8>,
+    /// Device variant: the subscriptions, a bit each, whose stream was not polled after the wake
+    /// that queued a delivery: nothing wakes them again.
+    pub(crate) asleep: u8,
     /// How many times the connection was lost.
     losses: u8,
     /// The session is over: nothing happens after it.
@@ -112,6 +115,9 @@ pub(crate) struct Rule {
     pub(crate) reserve_id: bool,
     /// Held deliveries reach a subscription as it joins the table, not at its SUBACK.
     pub(crate) release_at_join: bool,
+    /// Device variant: a stream says it is not ready while its oldest delivery waits for a place.
+    /// The core does not poll it then, and the waker the delivery spent is not stored again.
+    pub(crate) hint_hides_blocked: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,6 +177,7 @@ impl Config {
             buffer_q0: None,
             reserve_id: false,
             release_at_join: false,
+            hint_hides_blocked: false,
         },
     };
 }

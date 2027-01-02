@@ -296,7 +296,8 @@ async fn a_publish_given_up_stops_counting_as_waiting() {
 }
 
 /// With eight buffers three `QoS` 0 deliveries are in handlers at once: a batch ends there, and the
-/// subscription is not ready again until one of them is dropped.
+/// subscription yields no more until one of them is dropped. It asks to be polled all the same, for
+/// the poll is what registers the wake of the freed place.
 #[tokio::test]
 async fn handlers_hold_their_share_of_qos_0_deliveries_and_no_more() {
     session!(8, 8 => runner, server, connected);
@@ -324,10 +325,9 @@ async fn handlers_hold_their_share_of_qos_0_deliveries_and_no_more() {
         panic!("a batch waits");
     };
     assert_eq!(batch.len(), 3);
-    assert!(!hint.may_be_ready(), "the share is held");
+    assert!(hint.may_be_ready(), "deliveries wait");
     assert!(fill!().is_pending());
     batch.pop();
-    assert!(hint.may_be_ready(), "a place is free");
     let Poll::Ready(next) = fill!() else {
         panic!("a place is free");
     };

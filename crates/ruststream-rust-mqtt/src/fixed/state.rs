@@ -747,12 +747,14 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         self.hand_out(held.index)
     }
 
-    /// Whether the next poll of the entry `held` could yield.
+    /// Whether the entry `held` is to be polled.
+    ///
+    /// A queue that holds something says yes even while the handlers hold their share of `QoS` 0:
+    /// the embedded app does not poll a stream that says no, and the wake that queued the delivery
+    /// is spent, so the poll has to register anew.
     pub(crate) fn may_be_ready(&self, held: Held) -> bool {
         let entry = &self.subscriptions[held.index];
-        entry.generation != held.generation
-            || self.may_hand_out(held.index)
-            || (!entry.is_open() && entry.queue.is_empty())
+        entry.generation != held.generation || !entry.queue.is_empty() || !entry.is_open()
     }
 
     /// Ends every open subscription: its stream yields what waits and then ends, with `error`

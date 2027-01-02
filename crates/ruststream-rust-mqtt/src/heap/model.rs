@@ -100,6 +100,7 @@ const STATED: Rule = Rule {
     buffer_q0: None,
     reserve_id: false,
     release_at_join: true,
+    hint_hides_blocked: false,
 };
 
 /// One place in a queue, and a receive maximum of two.

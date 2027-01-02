@@ -40,8 +40,42 @@ fn room(config: &Config, state: &State, msg: Msg) -> bool {
                 .is_none_or(|most| q0 < usize::from(most)))
 }
 
+/// Whether the head of `sub`'s queue may go to a handler now.
+fn handable(config: &Config, state: &State, sub: usize) -> bool {
+    let q0_held = state
+        .handlers
+        .iter()
+        .flat_map(|h| &h.held)
+        .filter(|(q1, _)| !q1)
+        .count();
+    state.queues[sub].first().is_some_and(|msg| {
+        msg.q1
+            || config
+                .rule
+                .handler_q0
+                .is_none_or(|most| q0_held < usize::from(most))
+    })
+}
+
+/// Queues a delivery, which wakes the subscription's stream. The core asks the stream's hint
+/// before it polls: one that a delivery waits for a place hides is left with its waker spent.
+fn push(config: &Config, state: &mut State, sub: u8, msg: Msg) {
+    let at = usize::from(sub);
+    state.queues[at].push(msg);
+    // A handler that runs polls its stream again by itself once it ends.
+    let busy = state.handlers.iter().filter(|h| h.sub == sub).count();
+    let served = !config.embassy || state.opened == config.subs;
+    if config.rule.hint_hides_blocked
+        && served
+        && busy < usize::from(config.workers)
+        && !handable(config, state, at)
+    {
+        state.asleep |= 1 << sub;
+    }
+}
+
 /// Routes a delivery that has its buffer.
-fn place(state: &mut State, msg: Msg) {
+fn place(config: &Config, state: &mut State, msg: Msg) {
     // A persistent session's server sends before the subscription is in the table.
     if !state.joined(msg.sub) {
         if msg.q1 {
@@ -50,7 +84,7 @@ fn place(state: &mut State, msg: Msg) {
     } else if msg.fan && state.joined(1) {
         state.copying = Some(msg);
     } else {
-        state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
+        push(config, state, msg.sub, Msg { fan: false, ..msg });
     }
 }
 
@@ -71,7 +105,7 @@ impl Runner for Device {
             state.rx = Some(msg);
         } else {
             state.has = false;
-            place(state, msg);
+            place(config, state, msg);
         }
     }
 
@@ -82,7 +116,7 @@ impl Runner for Device {
                 && (room(config, state, msg) || (!msg.q1 && !state.joined(msg.sub)))
             {
                 state.rx = None;
-                place(state, msg);
+                place(config, state, msg);
             }
         } else if !state.has && state.copying.is_none() && used(state) < usize::from(config.buffers)
         {
@@ -95,6 +129,12 @@ impl Runner for Device {
         state: &State,
         out: &mut Vec<(Step, State)>,
     ) -> Result<(), &'static str> {
+        // A place was freed, and the stream that waited for it has no waker to hear of it.
+        let forgotten = (0..state.queues.len())
+            .any(|sub| state.asleep & (1 << sub) != 0 && handable(config, state, sub));
+        if forgotten {
+            return Err("a delivery waits that nobody is told of");
+        }
         let awaited = config.rule.keep_reading && state.awaited::<Self>(config) != 0;
         // The one publish that wants a buffer: the copy, or what the reader read.
         let wants = state.copying.or(state.rx);
@@ -108,8 +148,8 @@ impl Runner for Device {
             let mut next = state.clone();
             next.copying = None;
             let copy = next.copy_for_second(msg);
-            next.queues[1].push(copy);
-            next.queues[0].push(Msg { fan: false, ..msg });
+            push(config, &mut next, 1, copy);
+            push(config, &mut next, 0, Msg { fan: false, ..msg });
             out.push((Step::Copy, next));
         }
         let Some(msg) = wants else { return Ok(()) };
@@ -120,7 +160,7 @@ impl Runner for Device {
             let mut next = state.clone();
             if state.copying.is_some() {
                 next.copying = None;
-                next.queues[0].push(Msg { fan: false, ..msg });
+                push(config, &mut next, 0, Msg { fan: false, ..msg });
             } else {
                 next.rx = None;
             }
@@ -150,6 +190,7 @@ const CLOSED: Rule = Rule {
     buffer_q0: None,
     reserve_id: false,
     release_at_join: true,
+    hint_hides_blocked: false,
 };
 
 /// `rule` over `buffers` with the receive maximum `rmax`.
@@ -436,6 +477,32 @@ fn a_limit_on_every_buffer_of_qos_0_needs_no_eviction() {
         workers: 2,
         ..device(rule, 4, 2)
     });
+}
+
+/// A hint that says no while a delivery waits for a place leaves it with no waker, once the place
+/// is free.
+#[test]
+fn a_hint_that_hides_a_blocked_delivery_forgets_it() {
+    for embassy in [true, false] {
+        let config = Config {
+            subs: 2,
+            workers: 1,
+            embassy,
+            publishes: 0,
+            ..split(4)
+        };
+        holds::<Device>(&config);
+        breaks::<Device>(
+            &Config {
+                rule: Rule {
+                    hint_hides_blocked: true,
+                    ..config.rule
+                },
+                ..config
+            },
+            "nobody is told",
+        );
+    }
 }
 
 /// A delivery two subscriptions take needs two buffers while the server counts it once.
