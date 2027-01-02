@@ -12,7 +12,8 @@
 //!
 //! Left out: a write that blocks, the command channel and the send buffers (the runner always
 //! drains them), `QoS` 2 (a PUBREC and a PUBCOMP stand in the same place as a PUBACK), keyed
-//! workers, the deferred retry (its copy holds no receive buffer), a lost connection.
+//! workers, the deferred retry (its copy holds no receive buffer), a connect again without a
+//! reboot (the broker's memory is taken once).
 
 // Each build compiles one variant's runner, so part of the shared world goes unused in either, and
 // a step's fields are read only when an order is printed.
@@ -79,8 +80,14 @@ pub(crate) struct State {
     pub(crate) copying: Option<Msg>,
     /// Heap variant: deliveries set aside.
     pub(crate) parked: Vec<Msg>,
-    /// Heap variant: acknowledgements queued behind a publish the runner is still sending.
-    unacked: u8,
+    /// Heap variant: the subscription of each acknowledgement queued behind a publish the runner
+    /// is still sending.
+    unacked: Vec<u8>,
+    /// Acknowledgements the server counts again by subscription: the ones it resends after a
+    /// lost connection, before anything new.
+    redeliver: Vec<u8>,
+    /// How many times the connection was lost.
+    losses: u8,
     /// The session is over: nothing happens after it.
     ended: bool,
 }
@@ -133,6 +140,8 @@ pub(crate) struct Config {
     pub(crate) lost: u8,
     /// An awaited answer may be overdue, which ends the session.
     pub(crate) deadline: bool,
+    /// How many times the connection may be lost, at any point.
+    pub(crate) drops: u8,
     pub(crate) rule: Rule,
 }
 
@@ -152,6 +161,7 @@ impl Config {
         parked_bound: 8,
         lost: 0,
         deadline: false,
+        drops: 0,
         rule: Rule {
             keep_reading: false,
             drop_q0: false,
@@ -191,6 +201,8 @@ pub(crate) enum Step {
     LoseAnswer,
     /// The awaited answer is overdue: the session ends.
     GiveUp,
+    /// The connection is lost, and the next session resumes what the server kept.
+    Lose,
 }
 
 /// What a variant's runner does with the connection.
@@ -220,6 +232,7 @@ impl State {
     fn new(config: &Config) -> Self {
         Self {
             queues: vec![Vec::new(); usize::from(config.subs)],
+            redeliver: vec![0; usize::from(config.subs)],
             ..Self::default()
         }
     }
@@ -289,7 +302,44 @@ impl State {
             .flat_map(|h| &h.held)
             .filter(|(q1, owner)| *q1 && *owner)
             .count();
-        u8::try_from(msgs + handled).unwrap_or(u8::MAX) + self.unacked
+        u8::try_from(msgs + handled + self.unacked.len()).unwrap_or(u8::MAX)
+    }
+
+    /// The session after a lost connection. The crate ends every stream and answers everyone who
+    /// waits, and a new connect starts with an empty pool, free identifiers and no subscription.
+    /// The server keeps the session: what it had not seen acknowledged comes again.
+    fn reconnected(&self, config: &Config) -> Self {
+        let mut next = Self::new(config);
+        next.losses = self.losses + 1;
+        next.redeliver.clone_from(&self.redeliver);
+        let wire = self.wire.iter().filter_map(|packet| match packet {
+            Packet::Publish(msg) => Some(msg),
+            _ => None,
+        });
+        let client = self
+            .queues
+            .iter()
+            .flatten()
+            .chain(&self.held)
+            .chain(&self.rx)
+            .chain(&self.copying)
+            .chain(&self.parked);
+        let unsettled = wire
+            .chain(client)
+            .filter(|msg| msg.q1 && msg.owner)
+            .map(|msg| msg.sub)
+            .chain(
+                self.handlers
+                    .iter()
+                    .flat_map(|h| h.held.iter().map(|held| (h.sub, held)))
+                    .filter(|(_, (q1, owner))| *q1 && *owner)
+                    .map(|(sub, _)| sub),
+            )
+            .chain(self.unacked.iter().copied());
+        for sub in unsettled {
+            next.redeliver[usize::from(sub)] += 1;
+        }
+        next
     }
 
     /// The client's deliveries of one subscription, oldest first by `seq`.
@@ -378,16 +428,23 @@ fn world<R: Runner>(
         .count();
     let blocked = state.handlers.iter().any(|h| h.blocked);
 
-    // The server: `QoS` 0 without limit, `QoS` 1 up to the receive maximum.
+    // The server: what it resends first, then `QoS` 0 without limit and `QoS` 1 up to the receive
+    // maximum.
+    let persistent = config.resumed || state.losses > 0;
+    let resending = state.redeliver.iter().any(|&left| left > 0);
     for sub in 0..config.subs {
-        if !(config.resumed || state.asked(sub)) || on_wire >= usize::from(config.wire) {
+        let resend = state.redeliver[usize::from(sub)] > 0;
+        if !(persistent || state.asked(sub))
+            || on_wire >= usize::from(config.wire)
+            || (resending && !resend)
+        {
             continue;
         }
         for q1 in [false, true] {
-            if q1 && state.in_flight() >= config.rmax {
+            if (resend && !q1) || (!resend && q1 && state.in_flight() >= config.rmax) {
                 continue;
             }
-            let fan = config.fan && sub == 0 && (config.resumed || state.asked(1));
+            let fan = config.fan && sub == 0 && (persistent || state.asked(1));
             let msg = Msg {
                 sub,
                 q1,
@@ -396,6 +453,9 @@ fn world<R: Runner>(
                 fan,
             };
             let mut next = state.clone();
+            if resend {
+                next.redeliver[usize::from(sub)] -= 1;
+            }
             next.wire.push(Packet::Publish(msg));
             out.push((Step::ServerSends(msg), next));
         }
@@ -420,7 +480,7 @@ fn world<R: Runner>(
                     handler.left -= 1;
                     next.ids += 1;
                     next.wire.push(Packet::PubAck);
-                    next.unacked = 0;
+                    next.unacked.clear();
                 }
                 out.push((Step::ReadPubAck, next));
             }
@@ -456,6 +516,10 @@ fn world<R: Runner>(
             next.wire.push(Packet::SubAck);
             out.push((Step::Subscribe, next));
         }
+    }
+
+    if state.losses < config.drops {
+        out.push((Step::Lose, state.reconnected(config)));
     }
 
     handlers::<R>(config, state, out)?;
@@ -561,7 +625,8 @@ fn handlers<R: Runner>(
             let settled = next.handlers.remove(at);
             if blocked {
                 let acks = settled.held.iter().filter(|(q1, own)| *q1 && *own).count();
-                next.unacked += u8::try_from(acks).unwrap_or(0);
+                next.unacked.extend(std::iter::repeat_n(sub, acks));
+                next.unacked.sort_unstable();
             }
             out.push((Step::Settle { sub }, next));
         } else if !blocked {
@@ -656,7 +721,7 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
             }
             R::settle(config, &mut next);
             next.renumber();
-            let env = matches!(step, Step::ServerSends(_) | Step::LoseAnswer);
+            let env = matches!(step, Step::ServerSends(_) | Step::LoseAnswer | Step::Lose);
             match step {
                 Step::ReadSubAck => reads[at] |= SUB_ACK,
                 Step::ReadPubAck => reads[at] |= PUB_ACK,

@@ -194,6 +194,28 @@ struct Answer<const PACKET: usize> {
     waker: WakerRegistration,
 }
 
+/// How the receive buffers beside the reader's own are shared out. One buffer is the reader's and
+/// never goes into a queue; the server's share and the handlers' `QoS` 0 share make up the rest,
+/// the larger half for the server. The model of a session reads the same function.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shares {
+    /// The `QoS` 1 and 2 deliveries the server may have in flight: the receive maximum.
+    pub(crate) server: usize,
+    /// The `QoS` 0 deliveries the handlers may hold at once.
+    pub(crate) handlers_qos0: usize,
+}
+
+/// The shares of `messages` receive buffers.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn shares(messages: usize) -> Shares {
+    let handlers_qos0 = (messages - 1) / 2;
+    Shares {
+        server: messages - 1 - handlers_qos0,
+        handlers_qos0,
+    }
+}
+
 /// The packet identifiers of the `QoS` 1 and 2 publishes and the subscribes the server has not
 /// answered yet. The server's receive maximum bounds how many publishes are in flight.
 struct Window {
@@ -926,5 +948,22 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> fmt
             .field("packet", &PACKET)
             .field("subscriptions", &SUBSCRIPTIONS)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_gets_the_larger_half_of_the_buffers_beside_the_readers() {
+        for (messages, server, handlers_qos0) in [(3, 1, 1), (4, 2, 1), (5, 2, 2), (8, 4, 3)] {
+            let shares = shares(messages);
+            assert_eq!(
+                (shares.server, shares.handlers_qos0),
+                (server, handlers_qos0),
+                "{messages}"
+            );
+        }
     }
 }

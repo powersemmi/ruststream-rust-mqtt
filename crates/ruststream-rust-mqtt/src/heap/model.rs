@@ -201,6 +201,31 @@ fn a_lost_answer_ends_the_session_by_the_deadline() {
     }
 }
 
+/// The runner releases held deliveries as it writes the SUBSCRIBE, while the route is in the table
+/// from the join: on a session resumed after a lost connection a newer delivery read in between
+/// passes them. Released at the join, the rule holds across the loss.
+#[test]
+fn a_resumed_session_overtakes_held_deliveries_released_at_the_subscribe() {
+    for (subs, workers) in [(1, 1), (1, 2), (2, 1)] {
+        let config = Config {
+            subs,
+            workers,
+            drops: 1,
+            parked_bound: 3,
+            rule: STATED,
+            ..BASE
+        };
+        breaks::<Heap>(&config, "overtook");
+        holds::<Heap>(&Config {
+            rule: Rule {
+                release_at_join: true,
+                ..STATED
+            },
+            ..config
+        });
+    }
+}
+
 /// Walked with one or two places per queue, receive maximum 1 and 2, one and two packet
 /// identifiers, over (subscriptions, workers) (1, 1), (1, 3), (2, 1) and (2, 2), the last at one
 /// place and receive maximum 1 only; the fanning packet at (2, 1), one place, and not at receive

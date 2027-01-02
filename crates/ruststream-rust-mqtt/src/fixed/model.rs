@@ -9,6 +9,7 @@ use std::vec::Vec;
 
 extern crate std;
 
+use crate::fixed::state::shares;
 use crate::model::{Config, Msg, Rule, Runner, State, Step, breaks, holds};
 
 struct Device;
@@ -148,7 +149,7 @@ const CLOSED: Rule = Rule {
     handler_q0: Some(1),
     buffer_q0: None,
     reserve_id: false,
-    release_at_join: false,
+    release_at_join: true,
 };
 
 /// `rule` over `buffers` with the receive maximum `rmax`.
@@ -159,6 +160,17 @@ const fn device(rule: Rule, buffers: u8, rmax: u8) -> Config {
         rule,
         ..Config::TODAY
     }
+}
+
+/// The closed rule over `buffers`, shared out as the crate shares them.
+fn split(buffers: u8) -> Config {
+    let shares = shares(usize::from(buffers));
+    let narrow = |share| u8::try_from(share).expect("a model's pool fits a u8");
+    let rule = Rule {
+        handler_q0: Some(narrow(shares.handlers_qos0)),
+        ..CLOSED
+    };
+    device(rule, buffers, narrow(shares.server))
 }
 
 // Today's code. The crate stalls in both of these orders against a real server.
@@ -188,14 +200,32 @@ fn today_held_deliveries_are_overtaken_on_a_resumed_session() {
         publishes: 0,
         ..device(CLOSED, 3, 1)
     };
-    breaks::<Device>(&config, "overtook");
-    holds::<Device>(&Config {
-        rule: Rule {
-            release_at_join: true,
-            ..CLOSED
+    holds::<Device>(&config);
+    let as_today = Rule {
+        release_at_join: false,
+        ..CLOSED
+    };
+    breaks::<Device>(
+        &Config {
+            rule: as_today,
+            ..config
         },
+        "overtook",
+    );
+    // The same order comes of a connection lost under a session that started clean.
+    let lost = Config {
+        resumed: false,
+        drops: 1,
         ..config
-    });
+    };
+    holds::<Device>(&lost);
+    breaks::<Device>(
+        &Config {
+            rule: as_today,
+            ..lost
+        },
+        "overtook",
+    );
 }
 
 // The design as stated: keep reading, drop QoS 0, receive maximum one below the buffers.
@@ -274,6 +304,59 @@ fn an_identifier_reserved_for_a_delivery_covers_one_publish_only() {
 }
 
 // The closed rule holds, and each part of it is needed.
+
+#[test]
+fn the_crate_shares_the_buffers_so_that_the_rule_holds() {
+    for (buffers, workers, subs) in [(3, 2, 1), (3, 2, 2), (4, 2, 2), (4, 3, 1), (5, 3, 1)] {
+        holds::<Device>(&Config {
+            subs,
+            workers,
+            publishes: 2,
+            drops: 1,
+            ..split(buffers)
+        });
+    }
+    // A batch takes its `QoS` 0 deliveries against the same share.
+    holds::<Device>(&Config {
+        batch: 2,
+        publishes: 2,
+        drops: 1,
+        ..split(4)
+    });
+    holds::<Device>(&Config {
+        workers: 2,
+        publishes: 1,
+        ..split(8)
+    });
+}
+
+#[test]
+fn one_more_of_either_share_stops() {
+    for buffers in [3, 4, 5] {
+        let config = split(buffers);
+        let handlers = config.rule.handler_q0.expect("the split limits QoS 0");
+        let workers = handlers + 1;
+        breaks::<Device>(
+            &Config {
+                workers,
+                rule: Rule {
+                    handler_q0: Some(handlers + 1),
+                    ..config.rule
+                },
+                ..config
+            },
+            "PUBACK",
+        );
+        breaks::<Device>(
+            &Config {
+                workers,
+                rmax: config.rmax + 1,
+                ..config
+            },
+            "PUBACK",
+        );
+    }
+}
 
 #[test]
 fn two_buffers_cannot_hold_the_rule() {
@@ -372,20 +455,15 @@ fn no_receive_maximum_covers_a_delivery_for_two_subscriptions() {
 fn the_closed_rule_holds_over_the_wider_ranges() {
     // Two buffers cannot hold the rule: the reader, one `QoS` 0 and one `QoS` 1 are three.
     for buffers in 3..=5 {
-        let rmax = buffers - 2;
         for pids in 1..=3 {
             for (subs, workers, batch) in [(1, 1, 1), (1, 3, 1), (2, 1, 1), (2, 2, 1), (3, 1, 1)] {
                 for (embassy, resumed, batch) in
                     [(true, false, batch), (false, false, 2), (true, true, batch)]
                 {
-                    // Past four buffers these outgrow the walk.
-                    if buffers > 4 && (resumed || subs > 2) {
+                    // With the lost connection these outgrow the walk.
+                    if (buffers > 3 && subs > 2) || (buffers > 4 && resumed) {
                         continue;
                     }
-                    let rule = Rule {
-                        release_at_join: resumed,
-                        ..CLOSED
-                    };
                     let config = Config {
                         subs,
                         workers,
@@ -394,7 +472,8 @@ fn the_closed_rule_holds_over_the_wider_ranges() {
                         embassy,
                         resumed,
                         publishes: 2,
-                        ..device(rule, buffers, rmax)
+                        drops: 1,
+                        ..split(buffers)
                     };
                     let walk = holds::<Device>(&config);
                     std::println!(
