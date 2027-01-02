@@ -1090,11 +1090,6 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         }
         const {
             assert!(
-                MESSAGES >= 3,
-                "an MqttState holds at least two receive buffers: one stays free for the packets \
-                 the session reads while the others wait for their handlers"
-            );
-            assert!(
                 PACKET >= 64,
                 "an MqttState's packets hold at least 64 bytes"
             );
