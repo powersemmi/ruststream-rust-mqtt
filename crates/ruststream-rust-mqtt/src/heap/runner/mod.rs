@@ -63,7 +63,7 @@ const SEND_MAXIMUM: usize = 32;
 /// How many subscription identifiers one packet may name.
 const SUBSCRIPTION_IDENTIFIERS: usize = 4;
 /// How many user properties a packet carries, in either direction.
-const USER_PROPERTIES: usize = 16;
+pub(super) const USER_PROPERTIES: usize = 16;
 /// How many packets are read before a turn looks at the commands and the ping timer first: a
 /// socket that always has a packet would keep both waiting for as long as it does.
 const PACKETS_IN_A_ROW: u32 = 32;

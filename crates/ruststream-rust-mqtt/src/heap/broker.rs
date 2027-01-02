@@ -188,7 +188,7 @@ impl ConnectedMqttBroker {
         match &self.backend {
             Backend::Wire(link) => open_on_wire(link, filter).await,
             #[cfg(feature = "testing")]
-            Backend::InProcess(bus) => Ok(bus.subscribe(filter)),
+            Backend::InProcess(bus) => bus.subscribe(filter),
         }
     }
 }

@@ -2,12 +2,16 @@
 //! does not fit the packet size is refused with its message handed back, and every subscription a
 //! publish matches receives its own copy of the bytes.
 
+use futures::StreamExt;
 use ruststream::runtime::{EmbeddedApp, HandlerOutcome, Mounts, Out};
-use ruststream::testing::Outcome;
 use ruststream::testing::embedded::TestApp;
-use ruststream::{Deserialized, OutSlot, Outgoing, Publisher, Serialized, subscriber};
-use ruststream_rust_mqtt::MqttState;
+use ruststream::testing::{InProcess, Outcome};
+use ruststream::{
+    ConnectedBroker, Deserialized, OutSlot, Outgoing, Publisher, Serialized, Subscribe, Subscriber,
+    SubscriptionSource, subscriber,
+};
 use ruststream_rust_mqtt::prelude::*;
+use ruststream_rust_mqtt::{MqttError, MqttState};
 
 /// A frame as its bytes, borrowed from the receive buffer.
 #[derive(Deserialized)]
@@ -254,4 +258,29 @@ fn the_harness_refuses_to_inject_a_message_larger_than_the_packet() {
             .publish()
             .await;
     });
+}
+
+#[tokio::test]
+async fn a_subscription_cannot_be_opened_after_a_clone_shut_the_session_down() {
+    let connected = broker()
+        .connect_in_process()
+        .await
+        .expect("the in-process transport connects");
+    let mut open = MqttTopic::new("lane/a")
+        .subscribe(&connected)
+        .await
+        .expect("the subscription opens");
+    connected
+        .clone()
+        .shutdown()
+        .await
+        .expect("the session ends");
+
+    let by_name = Subscribe::subscribe(&connected, "lane/a").await;
+    assert!(matches!(by_name, Err(MqttError::NotConnected)));
+    let by_topic = MqttTopic::new("lane/a").subscribe(&connected).await;
+    assert!(matches!(by_topic, Err(MqttError::NotConnected)));
+    let by_filter = MqttFilter::new("lane/#").subscribe(&connected).await;
+    assert!(matches!(by_filter, Err(MqttError::NotConnected)));
+    assert!(open.stream().next().await.is_none(), "the stream ends");
 }
