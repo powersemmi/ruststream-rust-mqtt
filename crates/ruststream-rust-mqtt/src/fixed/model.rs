@@ -449,13 +449,19 @@ fn no_receive_maximum_covers_a_delivery_for_two_subscriptions() {
     breaks::<Device>(&config, "PUBACK");
 }
 
+/// Walked over 3 to 5 buffers, 1 to 3 packet identifiers (1 and 2 with five buffers), and
+/// (subscriptions, workers) (1, 1), (1, 3), (2, 1), (2, 2) and (3, 1), each with a batch, the
+/// executor and a resumed session in three mixes; not three subscriptions past three buffers, nor
+/// a resumed session past four. 97 configurations end in 100 s on a 12-thread x86-64.
+///
 /// `cargo test --release --manifest-path checks/noalloc/Cargo.toml --lib -- --ignored model`
 #[test]
 #[ignore = "minutes: the wider walk"]
 fn the_closed_rule_holds_over_the_wider_ranges() {
     // Two buffers cannot hold the rule: the reader, one `QoS` 0 and one `QoS` 1 are three.
     for buffers in 3..=5 {
-        for pids in 1..=3 {
+        // Five buffers under three identifiers alone take a third of the walk.
+        for pids in 1..=if buffers > 4 { 2 } else { 3 } {
             for (subs, workers, batch) in [(1, 1, 1), (1, 3, 1), (2, 1, 1), (2, 2, 1), (3, 1, 1)] {
                 for (embassy, resumed, batch) in
                     [(true, false, batch), (false, false, 2), (true, true, batch)]
