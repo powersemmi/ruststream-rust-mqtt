@@ -430,6 +430,8 @@ async fn serve<
     let mut suback_armed = Armed::new();
     let mut identifier = pin!(None);
     let mut identifier_armed = Armed::new();
+    // The identifier timer ran out with nobody waiting: it is put away before it is polled again.
+    let mut lapsed = false;
     let mut packets = 0;
     loop {
         if state.drops.is_due() && !state.awaits_an_answer(link) {
@@ -444,6 +446,11 @@ async fn serve<
         suback_armed.arm(oldest.filter(|_| limited), suback.as_mut(), || {
             N::sleep(keep_alive)
         });
+        if lapsed {
+            lapsed = false;
+            identifier_armed = Armed::new();
+            identifier.set(None);
+        }
         // A waiter that is given an identifier, or gives up, is not heard of again, so the wait
         // is looked at anew; one that still waits after that says so when it is polled.
         state.wanted = state.wanted && link.identifier_is_wanted();
@@ -524,6 +531,11 @@ async fn serve<
                 Step::Continue
             }
             Woken::SubackOverdue => return Err(give_up_on_suback(link, state, keep_alive)),
+            // The limit ends a session somebody waits in, and a wait that was given up is nobody.
+            Woken::IdentifierOverdue if !link.identifier_is_wanted() => {
+                lapsed = true;
+                Step::Continue
+            }
             Woken::IdentifierOverdue => {
                 return Err(MqttError::NoAnswer {
                     awaited: Awaited::Acknowledgement,

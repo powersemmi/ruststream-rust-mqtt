@@ -383,3 +383,41 @@ async fn a_subscription_waiting_for_an_identifier_reports_the_missing_answer() {
     assert_eq!(error, NO_ACKNOWLEDGEMENT);
     assert!(matches!(poll!(&mut runner), Poll::Pending));
 }
+
+/// A `QoS` 1 publish that leaves the broker's only identifier taken, and a second wait for one that
+/// is given up.
+macro_rules! given_up {
+    ($runner:ident, $server:ident, $connected:ident => $publisher:ident) => {{
+        let $publisher = publisher(&$connected, Qos::AtLeastOnce).await;
+        drive!(
+            $runner,
+            $publisher.publish(message!(), None),
+            "the first leaves"
+        )
+        .expect("it leaves");
+        let (_, first) = sent(&mut $server).await;
+        {
+            let mut held = pin!($publisher.publish(message!(), None));
+            assert!(poll!(&mut held).is_pending());
+            // The runner hears of the wait, and counts from here.
+            after!($runner, 0);
+        }
+        ($publisher, first)
+    }};
+}
+
+/// The limit ends a session somebody waits in: a wait that was given up leaves the session open.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
+async fn a_wait_that_was_given_up_does_not_end_the_session() {
+    connect!(config(), connack(1) => runner, server, connected);
+    let _publisher = given_up!(runner, server, connected => publisher);
+    after!(runner, 61);
+    let unacknowledged = self::publisher(&connected, Qos::AtMostOnce).await;
+    drive!(
+        runner,
+        unacknowledged.publish(message!(), None),
+        "the session is open"
+    )
+    .expect("it leaves");
+}
