@@ -252,6 +252,7 @@ pub(crate) async fn publisher_of<
 }
 
 /// Publishes `payload` to `topic`.
+#[allow(deprecated)] // The live suites publish raw bytes through `Publisher::publish` itself.
 pub(crate) async fn publish<
     const MESSAGES: usize,
     const PACKET: usize,

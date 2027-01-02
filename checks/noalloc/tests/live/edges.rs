@@ -56,6 +56,7 @@ async fn an_address_nothing_listens_on_is_refused_at_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // The refusal is read off `Publisher::publish`, the trait method itself.
 async fn after_a_shutdown_a_publish_is_refused_and_a_stream_ends() {
     let Some(url) = stand() else { return };
     let topic = topic("after-shutdown");
@@ -109,6 +110,7 @@ async fn a_delivery_acknowledged_after_the_session_ended_is_refused() {
 /// A publish larger than the state's packet is refused with its message and the sizes, however
 /// often it is tried: a refusal returns the send buffer and the packet identifier it took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // The refusal is read off `Publisher::publish`, the trait method itself.
 async fn a_publish_too_large_for_the_state_is_refused_with_its_message() {
     let Some(url) = stand() else { return };
     let topic = topic("too-large");
@@ -171,6 +173,7 @@ async fn a_delivery_larger_than_the_receive_buffer_is_kept_back_by_the_server() 
 /// A publish dropped while it waits for the runner gives its send buffer and identifier back: the
 /// broker still publishes after more drops than it has buffers and identifiers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // The publish under test is `Publisher::publish`, the trait method itself.
 async fn a_cancelled_publish_leaves_the_broker_able_to_publish() {
     let Some(url) = stand() else { return };
     let topic = topic("cancelled");

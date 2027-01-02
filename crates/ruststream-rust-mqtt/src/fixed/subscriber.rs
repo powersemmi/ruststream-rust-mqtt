@@ -100,6 +100,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Sub
     type Message = MqttMessage<MESSAGES, PACKET, SUBSCRIPTIONS>;
     type Error = MqttError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, MqttError>> + '_ {
         Deliveries { subscriber: self }
     }
