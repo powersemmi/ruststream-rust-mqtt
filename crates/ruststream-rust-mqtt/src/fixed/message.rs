@@ -25,8 +25,8 @@ use crate::qos::Qos;
 /// A PUBLISH the server sends once for several subscriptions reaches each of them as a delivery
 /// that reads the one buffer. The server gets its acknowledgement once every one of them is
 /// acknowledged or dropped with `nack(false)`. If one is not (`nack(true)`, a retry, a delivery
-/// or a subscription dropped unsettled), none is sent, and a resumed session brings the message
-/// to all of them again, those that had settled it included.
+/// or a subscription dropped unsettled), none is sent, and the server sends the message again
+/// when a persistent session resumes.
 ///
 /// A handler holds a `QoS` 0 delivery against the share
 /// [`MqttState`](crate::MqttState) gives them: with four receive buffers one is handled at a time,

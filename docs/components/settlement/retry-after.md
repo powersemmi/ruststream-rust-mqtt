@@ -19,6 +19,8 @@ The copy comes back to the subscription when the named topic matches the filter.
 The copy leaves through the policy of `out_retry`, such as [`MqttPublish`](../publishing/index.md), and carries the retry count in the `RETRY_COUNT_HEADER` header.
 
 On a device the copy waits in the store of the mount, and `.retry_capacity::<N>()` after the mount sets how many wait at once.
+On a device, a mount without `.retry_capacity::<N>()` keeps no copy, so `retry_after` does there what [`retry`](./nack.md) does: the delivery stays unacknowledged.
+When the store is full, the copy is lost and the original is acknowledged, unless the handler's `.error` takes the copy.
 
 ## Example
 
