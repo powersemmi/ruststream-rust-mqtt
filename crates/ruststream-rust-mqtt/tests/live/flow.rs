@@ -1,15 +1,115 @@
 //! The runner's flow control against the live stand: windows larger than the session's
-//! maximums, a full subscription queue, and the keep-alive.
+//! maximums, a full subscription queue, the order of deliveries, and the keep-alive.
 
+use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::mpsc::channel;
 
-use ruststream::{ConnectedBroker, IncomingMessage, Settle};
-use ruststream_rust_mqtt::{MqttConfig, MqttPublish, Qos};
+use ruststream::runtime::{Control, EmbeddedApp, MountSteps, Mounts};
+use ruststream::{ConnectedBroker, Deserialized, IncomingMessage, Settle, subscriber};
+use ruststream_rust_mqtt::{MqttBroker, MqttConfig, MqttPublish, MqttTopic, Qos};
+use tokio::time::timeout;
 
 use crate::support::{
-    connect, live_broker, live_broker_with, next, open, publish, publisher_of, stand, topic,
-    unique_client_id,
+    Frame, WAIT, connack, connect, live_broker, live_broker_with, next, open, publish,
+    publisher_of, read_packet, scripted, stand, topic, unique_client_id,
 };
+
+/// How many jobs the scripted server sends: within the receive maximum of the session, 32.
+const JOBS: u8 = 24;
+
+/// The jobs in the order their handlers started.
+static STARTED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+#[derive(Deserialized)]
+struct Job<'a>(&'a [u8]);
+
+#[subscriber(
+    MqttTopic::new("jobs").buffer(NonZeroUsize::MIN),
+    reply("done")
+)]
+async fn work(job: &Job<'_>) -> Frame {
+    STARTED.lock().expect("the order").push(job.0[0]);
+    Frame(job.0.to_vec())
+}
+
+#[ruststream::app(runtime = embassy)]
+fn workshop(broker: MqttBroker) -> EmbeddedApp<impl Mounts> {
+    EmbeddedApp::new().with_broker(broker, |b| b.include(work).pool::<2>())
+}
+
+/// A `QoS` 1 PUBLISH of job `number`, naming subscription identifier 1.
+fn job(number: u8) -> [u8; 14] {
+    let packet_identifier = number + 1;
+    [
+        0x32,
+        12,
+        0,
+        4,
+        b'j',
+        b'o',
+        b'b',
+        b's',
+        0,
+        packet_identifier,
+        2,
+        0x0B,
+        1,
+        number,
+    ]
+}
+
+/// The server takes one reply at a time, so the runner holds publishes and reads on while the
+/// workers take from a queue of one place.
+#[tokio::test(flavor = "current_thread")]
+async fn two_workers_take_qos_1_deliveries_in_order_while_replies_are_held_back() {
+    static CONTROL: Control = Control::new();
+    let (acknowledged, acknowledgements) = channel();
+    let url = scripted(move |stream| {
+        read_packet(stream)?;
+        stream.write_all(&connack(60, 1))?;
+        let (_, body) = read_packet(stream)?;
+        stream.write_all(&[0x90, 4, body[0], body[1], 0, 1])?;
+        let mut sent = 0;
+        while sent < 4 {
+            stream.write_all(&job(sent))?;
+            sent += 1;
+        }
+        let (mut replies, mut acks) = (0, Vec::new());
+        while replies < JOBS || acks.len() < usize::from(JOBS) {
+            let (kind, body) = read_packet(stream)?;
+            match kind & 0xF0 {
+                // A reply: another job goes first, and only then the place is freed.
+                0x30 => {
+                    replies += 1;
+                    if sent < JOBS {
+                        stream.write_all(&job(sent))?;
+                        sent += 1;
+                    }
+                    let at = 2 + usize::from(body[1]);
+                    stream.write_all(&[0x40, 2, body[at], body[at + 1]])?;
+                }
+                0x40 => acks.push(body[1] - 1),
+                _ => {}
+            }
+        }
+        let _ = acknowledged.send(acks);
+        Ok(())
+    });
+    let run = workshop(live_broker(&url)).run(&CONTROL);
+    timeout(WAIT, run)
+        .await
+        .expect("every job is done and the server goes")
+        .expect("the run is not an error");
+
+    let jobs: Vec<u8> = (0..JOBS).collect();
+    assert_eq!(*STARTED.lock().expect("the order"), jobs);
+    let mut acks = acknowledgements.try_recv().expect("the acknowledgements");
+    acks.sort_unstable();
+    assert_eq!(acks, jobs);
+}
 
 /// More messages in a row than the session's windows hold (32 in flight each way): each one is
 /// sent, delivered and acknowledged, so neither window fills up for good.
