@@ -4,7 +4,9 @@
 //!
 //! The question it answers: from every reachable state in which somebody waits for an answer of the
 //! server (a SUBACK, or a PUBACK once the packet identifiers are out), can that answer still be
-//! read? The server is never counted on to send anything more. It also checks that no `QoS` 1
+//! read, or can the session still end? The server is never counted on to send anything more, and
+//! it may drop an answer ([`Config::lost`]): then only the runner's deadline ([`Config::deadline`])
+//! ends the wait, and everyone who waited is answered. It also checks that no `QoS` 1
 //! delivery is dropped, that a subscription's deliveries reach its handlers in order, and how many
 //! deliveries are set aside.
 //!
@@ -79,6 +81,8 @@ pub(crate) struct State {
     pub(crate) parked: Vec<Msg>,
     /// Heap variant: acknowledgements queued behind a publish the runner is still sending.
     unacked: u8,
+    /// The session is over: nothing happens after it.
+    ended: bool,
 }
 
 /// The changes to today's code under test; all off is today's code.
@@ -125,6 +129,10 @@ pub(crate) struct Config {
     pub(crate) fan: bool,
     /// How many deliveries may be set aside before the walk calls it unbounded.
     pub(crate) parked_bound: u8,
+    /// The answers the server may drop: [`SUB_ACK`], [`PUB_ACK`].
+    pub(crate) lost: u8,
+    /// An awaited answer may be overdue, which ends the session.
+    pub(crate) deadline: bool,
     pub(crate) rule: Rule,
 }
 
@@ -142,6 +150,8 @@ impl Config {
         resumed: false,
         fan: false,
         parked_bound: 8,
+        lost: 0,
+        deadline: false,
         rule: Rule {
             keep_reading: false,
             drop_q0: false,
@@ -163,11 +173,22 @@ pub(crate) enum Step {
     ReadSubAck,
     Join,
     Subscribe,
-    Take { sub: u8, publishes: u8 },
-    Publish { sub: u8 },
-    Settle { sub: u8 },
+    Take {
+        sub: u8,
+        publishes: u8,
+    },
+    Publish {
+        sub: u8,
+    },
+    Settle {
+        sub: u8,
+    },
     Copy,
     Drop(Msg),
+    /// The server's queue to the client was full: an answer never comes.
+    LoseAnswer,
+    /// The awaited answer is overdue: the session ends.
+    GiveUp,
 }
 
 /// What a variant's runner does with the connection.
@@ -190,8 +211,8 @@ pub(crate) trait Runner {
     ) -> Result<(), &'static str>;
 }
 
-const SUB_ACK: u8 = 1;
-const PUB_ACK: u8 = 2;
+pub(crate) const SUB_ACK: u8 = 1;
+pub(crate) const PUB_ACK: u8 = 2;
 
 impl State {
     fn new(config: &Config) -> Self {
@@ -226,6 +247,9 @@ impl State {
     /// Whether somebody waits for an answer only the wire can bring.
     pub(crate) fn awaited<R: Runner>(&self, config: &Config) -> u8 {
         let mut awaited = 0;
+        if self.ended {
+            return awaited;
+        }
         if self.step == 2 {
             awaited |= SUB_ACK;
         }
@@ -340,6 +364,11 @@ fn world<R: Runner>(
     state: &State,
     out: &mut Vec<(Step, State)>,
 ) -> Result<(), &'static str> {
+    if state.ended {
+        return Ok(());
+    }
+    answers::<R>(config, state, out);
+
     let on_wire = state
         .wire
         .iter()
@@ -429,6 +458,34 @@ fn world<R: Runner>(
 
     handlers::<R>(config, state, out)?;
     Ok(())
+}
+
+/// The server drops an answer, and the runner gives up on an overdue one.
+fn answers<R: Runner>(config: &Config, state: &State, out: &mut Vec<(Step, State)>) {
+    for (at, packet) in state.wire.iter().enumerate() {
+        let answer = match packet {
+            Packet::SubAck => SUB_ACK,
+            Packet::PubAck => PUB_ACK,
+            Packet::Publish(_) => continue,
+        };
+        if config.lost & answer != 0 {
+            let mut next = state.clone();
+            next.wire.remove(at);
+            out.push((Step::LoseAnswer, next));
+        }
+    }
+    if config.deadline && state.awaited::<R>(config) != 0 {
+        let mut next = state.clone();
+        next.ended = true;
+        next.wire.clear();
+        // The publish in hand is answered "not sent", a SUBSCRIBE on its way "refused".
+        for handler in next.handlers.iter_mut().filter(|handler| handler.blocked) {
+            handler.blocked = false;
+            handler.left = 0;
+        }
+        next.step = 0;
+        out.push((Step::GiveUp, next));
+    }
 }
 
 /// A handler takes what waits, publishes, and settles.
@@ -589,12 +646,20 @@ pub(crate) fn walk<R: Runner>(config: &Config) -> Result<Walk, Broken> {
                     trace: trace(&parents, from),
                 });
             }
+            if next.ended && (next.step == 2 || next.handlers.iter().any(|h| h.blocked)) {
+                return Err(Broken {
+                    why: "the session ended with somebody still waiting".into(),
+                    trace: trace(&parents, from),
+                });
+            }
             R::settle(config, &mut next);
             next.renumber();
-            let env = matches!(step, Step::ServerSends(_));
+            let env = matches!(step, Step::ServerSends(_) | Step::LoseAnswer);
             match step {
                 Step::ReadSubAck => reads[at] |= SUB_ACK,
                 Step::ReadPubAck => reads[at] |= PUB_ACK,
+                // The end of the session answers whatever is awaited.
+                Step::GiveUp => reads[at] |= SUB_ACK | PUB_ACK,
                 _ => {}
             }
             let to = if let Some(&to) = seen.get(&next) {

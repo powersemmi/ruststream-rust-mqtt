@@ -1,7 +1,8 @@
 //! The runner of the heap variant in the [model](crate::model) of a session: a bounded queue per
 //! subscription, deliveries set aside while their queue is full, and a publish the runner sends
-//! itself, reading until the server's receive maximum lets it out. It is `runner.rs` under the
-//! rule: while an answer is awaited the runner reads, sets `QoS` 1 aside and drops `QoS` 0.
+//! itself, reading until the server's receive maximum lets it out. It is `runner/` under the
+//! rule: while an answer is awaited the runner reads, sets `QoS` 1 aside and drops `QoS` 0, and
+//! an answer that never comes ends the session.
 
 // The cases name first what they change.
 #![allow(clippy::inconsistent_struct_constructor)]
@@ -10,7 +11,7 @@ use std::vec::Vec;
 
 extern crate std;
 
-use crate::model::{Config, Msg, Rule, Runner, State, Step, breaks, holds};
+use crate::model::{Config, Msg, PUB_ACK, Rule, Runner, SUB_ACK, State, Step, breaks, holds};
 
 /// `AFTER_COPIES`: a `QoS` 1 delivery whose copies were set aside waits for them, so the server
 /// keeps counting it until the copies have their places.
@@ -174,6 +175,28 @@ fn copies_for_a_second_subscription_are_bounded_by_the_receive_maximum() {
     breaks::<Heap<false>>(&config, "set aside");
 }
 
+/// A server whose queue to the client is full drops an answer. Nothing but the deadline ends
+/// the wait for it.
+#[test]
+fn a_lost_answer_ends_the_session_by_the_deadline() {
+    // The SUBACK of the only subscription; a PUBACK that holds the packet identifier a second
+    // publish needs.
+    for (lost, publishes, name) in [(SUB_ACK, 0, "SUBACK"), (PUB_ACK, 2, "PUBACK")] {
+        let config = Config {
+            lost,
+            publishes,
+            parked_bound: 3,
+            rule: STATED,
+            ..BASE
+        };
+        breaks::<Heap>(&config, name);
+        holds::<Heap>(&Config {
+            deadline: true,
+            ..config
+        });
+    }
+}
+
 /// `cargo test --release --all-features --lib -- --ignored heap::model`
 #[test]
 #[ignore = "minutes: the wider walk"]
@@ -196,6 +219,8 @@ fn the_rule_holds_over_the_wider_ranges() {
                             fan,
                             buffers: queue,
                             publishes: 2,
+                            lost: SUB_ACK | PUB_ACK,
+                            deadline: true,
                             rule: STATED,
                             ..Config::TODAY
                         });
