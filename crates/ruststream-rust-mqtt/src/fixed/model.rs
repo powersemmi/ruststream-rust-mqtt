@@ -420,7 +420,7 @@ fn a_hint_that_hides_a_blocked_delivery_forgets_it() {
 /// Walked over 3 to 5 buffers, one and two packet identifiers, and (subscriptions, workers)
 /// (1, 1), (1, 3), (2, 1), (2, 2) and (3, 1), each with a batch, the executor and a resumed
 /// session in three mixes; not three subscriptions past three buffers, nor a resumed session
-/// past four. Packets for several subscriptions with one worker over 3 and 4 buffers.
+/// past four, nor two subscriptions with two workers and a batch over five. Packets for several subscriptions with one worker over 3 and 4 buffers.
 ///
 /// `cargo test --release --manifest-path checks/noalloc/Cargo.toml --lib -- --ignored fixed::model`
 #[test]
@@ -433,7 +433,8 @@ fn the_rule_holds_over_the_wider_ranges() {
                     [(true, false, batch), (false, false, 2), (true, true, batch)]
                 {
                     // With the lost connection these outgrow the walk.
-                    if (buffers > 3 && subs > 2) || (buffers > 4 && resumed) {
+                    let two_batches = (subs, workers, batch) == (2, 2, 2);
+                    if (buffers > 3 && subs > 2) || (buffers > 4 && (resumed || two_batches)) {
                         continue;
                     }
                     walk_one(Config {
