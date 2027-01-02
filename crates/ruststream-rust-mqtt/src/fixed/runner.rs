@@ -430,7 +430,8 @@ async fn serve<
     let mut suback_armed = Armed::new();
     let mut identifier = pin!(None);
     let mut identifier_armed = Armed::new();
-    // The identifier timer ran out with nobody waiting: it is put away before it is polled again.
+    // The identifier timer has run out: it is put away before it is polled again, and what it was
+    // armed for stays, so the next wait finds the limit over.
     let mut lapsed = false;
     let mut packets = 0;
     loop {
@@ -448,16 +449,23 @@ async fn serve<
         });
         if lapsed {
             lapsed = false;
-            identifier_armed = Armed::new();
             identifier.set(None);
         }
         // A waiter that is given an identifier, or gives up, is not heard of again, so the wait
         // is looked at anew; one that still waits after that says so when it is polled.
         state.wanted = state.wanted && link.identifier_is_wanted();
-        let waiting = state.wanted.then(|| state.published.acknowledgements());
-        identifier_armed.arm(waiting.filter(|_| limited), identifier.as_mut(), || {
-            N::sleep(keep_alive)
-        });
+        // One limit from the first wait that found every identifier taken: only an acknowledgement
+        // or a freed identifier starts it anew, and a waiter that leaves does not.
+        if state.wanted && limited {
+            let progress = (state.published.acknowledgements(), link.freed_identifiers());
+            identifier_armed.arm(Some(progress), identifier.as_mut(), || N::sleep(keep_alive));
+            if identifier.as_ref().as_pin_ref().is_none() {
+                return Err(MqttError::NoAnswer {
+                    awaited: Awaited::Acknowledgement,
+                    waited: keep_alive,
+                });
+            }
+        }
         // The limits come first: a socket that always has a packet must not outlast them.
         let overdue = select(elapsed(suback.as_mut()), elapsed(identifier.as_mut()));
         // A socket that always has a packet keeps the commands and the ping waiting. After
@@ -531,16 +539,11 @@ async fn serve<
                 Step::Continue
             }
             Woken::SubackOverdue => return Err(give_up_on_suback(link, state, keep_alive)),
-            // The limit ends a session somebody waits in, and a wait that was given up is nobody.
-            Woken::IdentifierOverdue if !link.identifier_is_wanted() => {
-                lapsed = true;
-                Step::Continue
-            }
+            // Whether it ends the session is for the top of the loop: it does where somebody waits.
             Woken::IdentifierOverdue => {
-                return Err(MqttError::NoAnswer {
-                    awaited: Awaited::Acknowledgement,
-                    waited: keep_alive,
-                });
+                lapsed = true;
+                state.wanted = link.identifier_is_wanted();
+                Step::Continue
             }
         };
         if matches!(step, Step::Stop) {

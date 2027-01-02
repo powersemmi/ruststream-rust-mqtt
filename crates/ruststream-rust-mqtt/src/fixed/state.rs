@@ -225,6 +225,8 @@ struct Window {
     next: u16,
     used: FixedVec<u16, IN_FLIGHT>,
     limit: usize,
+    /// How many identifiers were given back, which the runner reads to tell that one became free.
+    freed: u32,
     /// The handles that found every identifier taken and still wait for one.
     waiting: usize,
     /// A [`Command::IdentifierWanted`] went to the runner and it has not since found that nobody
@@ -240,6 +242,7 @@ impl Window {
             next: 0,
             used: FixedVec::new(),
             limit: IN_FLIGHT,
+            freed: 0,
             waiting: 0,
             told: false,
             waiters: MultiWakerRegistration::new(),
@@ -268,6 +271,7 @@ impl Window {
     fn release(&mut self, packet: u16) {
         if let Some(at) = self.used.iter().position(|used| *used == packet) {
             self.used.swap_remove(at);
+            self.freed = self.freed.wrapping_add(1);
             self.waiters.wake();
         }
     }
@@ -940,6 +944,11 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             }
             wanted
         })
+    }
+
+    /// How many identifiers were given back so far.
+    pub(crate) fn freed_identifiers(&self) -> u32 {
+        self.window.lock(|window| window.borrow().freed)
     }
 
     pub(crate) fn release_packet(&self, packet: u16) {

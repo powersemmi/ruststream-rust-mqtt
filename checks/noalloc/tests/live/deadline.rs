@@ -421,3 +421,96 @@ async fn a_wait_that_was_given_up_does_not_end_the_session() {
     )
     .expect("it leaves");
 }
+
+/// The limit passed with nobody waiting is not forgotten: the next wait ends the session.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
+async fn the_next_wait_after_the_limit_ends_the_session() {
+    connect!(config(), connack(1) => runner, server, connected);
+    let (publisher, _) = given_up!(runner, server, connected => publisher);
+    after!(runner, 61);
+    let next = publisher.publish(message!(), None);
+    let error = drive!(runner, next, "the publish answers").expect_err("not sent");
+    assert_eq!(error.into_error(), NOT_SENT);
+    let ended = drive!(runner, connected.shutdown(), "the shutdown answers");
+    assert_eq!(ended.expect_err("the session was lost"), NO_ACKNOWLEDGEMENT);
+}
+
+/// An acknowledgement that comes after the limit passed, and before the next wait, gives the
+/// publishes behind it the whole limit again.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
+async fn an_acknowledgement_before_the_next_wait_starts_the_limit_anew() {
+    connect!(config(), connack(1) => runner, server, connected);
+    let (publisher, first) = given_up!(runner, server, connected => publisher);
+    after!(runner, 61);
+    server
+        .write_all(&[0x40, 2, first[3], first[4]])
+        .await
+        .expect("the PUBACK");
+    after!(runner, 0);
+    drive!(
+        runner,
+        publisher.publish(message!(), None),
+        "an identifier is free"
+    )
+    .expect("it leaves");
+    let mut held = pin!(publisher.publish(message!(), None));
+    assert!(poll!(&mut held).is_pending());
+    after!(runner, 0);
+    after!(runner, 59);
+    assert!(poll!(&mut held).is_pending());
+    after!(runner, 2);
+    let error = drive!(runner, held, "the publish answers").expect_err("not sent");
+    assert_eq!(error.into_error(), NOT_SENT);
+}
+
+/// Publishes that are given up and tried again wait for one limit, whatever else the runner does
+/// between them.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
+async fn publishes_given_up_and_tried_again_wait_for_one_limit() {
+    connect!(config(), connack(1) => runner, server, connected);
+    let (publisher, _) = given_up!(runner, server, connected => publisher);
+    after!(runner, 30);
+    // A command the runner takes while nobody waits.
+    let unacknowledged = self::publisher(&connected, Qos::AtMostOnce).await;
+    drive!(
+        runner,
+        unacknowledged.publish(message!(), None),
+        "a QoS 0 publish"
+    )
+    .expect("it leaves");
+    let mut held = pin!(publisher.publish(message!(), None));
+    assert!(poll!(&mut held).is_pending());
+    after!(runner, 0);
+    after!(runner, 31);
+    let error = drive!(runner, held, "the publish answers").expect_err("not sent");
+    assert_eq!(error.into_error(), NOT_SENT);
+}
+
+/// A `SUBACK` frees its subscription's identifier, and the publishes behind it wait anew.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
+async fn a_freed_identifier_starts_the_limit_anew() {
+    connect!(config(), connack(1) => runner, server, connected);
+    let publisher = publisher(&connected, Qos::AtLeastOnce).await;
+    let mut opening = pin!(MqttTopic::new("a").subscribe(&connected));
+    assert!(poll!(&mut opening).is_pending());
+    assert!(poll!(&mut runner).is_pending());
+    let mut first = pin!(publisher.publish(message!(), None));
+    assert!(poll!(&mut first).is_pending());
+    after!(runner, 0);
+    after!(runner, 50);
+    grant(&mut server).await;
+    let _subscriber = drive!(runner, opening, "the subscription opens").expect("it opens");
+    drive!(runner, first, "the identifier is free").expect("it leaves");
+    let mut held = pin!(publisher.publish(message!(), None));
+    assert!(poll!(&mut held).is_pending());
+    after!(runner, 0);
+    after!(runner, 59);
+    assert!(poll!(&mut held).is_pending());
+    after!(runner, 2);
+    let error = drive!(runner, held, "the publish answers").expect_err("not sent");
+    assert_eq!(error.into_error(), NOT_SENT);
+}
