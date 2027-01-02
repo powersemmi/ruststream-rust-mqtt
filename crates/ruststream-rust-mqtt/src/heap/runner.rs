@@ -4,19 +4,27 @@
 //! broker, opens the connection, and then serves one loop: packets from the server, commands from
 //! the broker's handles, and the keep-alive timer. Each of them is a step that completes without
 //! waiting on the others, so a handler's acknowledgement never waits behind a read.
+//!
+//! A full queue of one subscription stops the reading, which holds the server back. While an
+//! answer of the server is awaited (a SUBACK, or the acknowledgement that frees a place for a
+//! publish) the runner reads on: what does not fit is set aside at `QoS` 1 and 2, where the
+//! receive maximum bounds it, and dropped at `QoS` 0. After each of these the runner yields, so
+//! the executor's other tasks run while the socket always has a packet to read.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
-use core::future::poll_fn;
+use core::future::{pending, poll_fn};
 use core::mem;
 use core::num::NonZero;
 use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
+use embassy_futures::yield_now;
 use embedded_io_async::{Read, Write};
 use rust_mqtt::buffer::AllocBuffer;
 use rust_mqtt::client::event::{Event, Publish};
@@ -31,6 +39,7 @@ use rust_mqtt::types::{
     TopicFilter, TopicName, VarByteInt,
 };
 use ruststream::HeaderMap;
+use ruststream::diagnostics::warn;
 
 use crate::heap::error::MqttError;
 use crate::heap::link::{Command, Link, Phase, Shared, Staged, SubscribeRequest};
@@ -217,13 +226,109 @@ enum Step {
 struct State {
     /// Subscribes the server has not answered yet, by packet identifier.
     pending: Vec<(PacketIdentifier, Shared<SubscribeRequest>)>,
-    /// Deliveries routed to a full queue: the runner reads nothing more until they are in.
-    parked: Vec<(MqttMessage, Shared<Queue>)>,
+    /// Deliveries routed to a full queue, oldest first. Unless an answer is awaited, the runner
+    /// reads nothing more until they are in.
+    parked: Vec<Parked>,
+    /// A publish is waiting for the server to free a place for it.
+    publishing: bool,
+    /// The `QoS` 0 deliveries dropped since the session began.
+    drops: Drops,
+    /// The delivery just routed found a full queue.
+    held_back: bool,
+    /// The number of the last delivery that went to several subscriptions.
+    fans: u32,
     /// `QoS` 1 and 2 deliveries no subscription takes yet: a persistent session's server sends
     /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
     /// wait, unacknowledged, for the subscription that takes them; the server's receive maximum
     /// bounds how many there are.
     held: Vec<MqttMessage>,
+}
+
+impl State {
+    /// Whether somebody waits for an answer that only a read can bring.
+    const fn awaited(&self) -> bool {
+        self.publishing || !self.pending.is_empty()
+    }
+
+    /// Closes the count of dropped deliveries once no answer is awaited.
+    fn end_wait(&mut self) {
+        if !self.awaited() {
+            let due = self.drops.due();
+            Drops::report(due);
+        }
+    }
+}
+
+/// A delivery whose queue had no room for it.
+struct Parked {
+    message: MqttMessage,
+    queue: Shared<Queue>,
+    fan: Option<Fan>,
+}
+
+/// The part a set-aside delivery has in one that went to several subscriptions and is to be
+/// acknowledged: a copy, or the one that owns the acknowledgement. Both carry its number.
+#[derive(Clone, Copy)]
+enum Fan {
+    Copy(u32),
+    Owner(u32),
+}
+
+/// The `QoS` 0 deliveries dropped since the session began. The first is reported at once; the
+/// sum when a wait ends, after the first time only once it has doubled, and when the session ends.
+#[derive(Default)]
+struct Drops {
+    total: usize,
+    reported: usize,
+}
+
+impl Drops {
+    fn count(&mut self, queue: &Queue) {
+        if self.total == 0 {
+            warn!(
+                target: "ruststream::rust_mqtt",
+                filter = %queue.filter(),
+                size = queue.capacity(),
+                "an MQTT subscription is full while the server's answer is awaited: QoS 0 deliveries are dropped"
+            );
+        }
+        self.total = self.total.saturating_add(1);
+    }
+
+    /// The sum to report at the end of a wait, if it is due.
+    fn due(&mut self) -> Option<usize> {
+        let due = self.total > 0 && self.total >= self.reported.saturating_mul(2);
+        due.then(|| {
+            self.reported = self.total;
+            self.total
+        })
+    }
+
+    /// The sum to report at the end of the session, if the last report fell short of it.
+    fn rest(&mut self) -> Option<usize> {
+        let rest = self.total > self.reported;
+        rest.then(|| {
+            self.reported = self.total;
+            self.total
+        })
+    }
+
+    fn report(sum: Option<usize>) {
+        if let Some(dropped) = sum {
+            warn!(
+                target: "ruststream::rust_mqtt",
+                dropped,
+                "the MQTT runner has dropped QoS 0 deliveries while it waited for the server, since the session began"
+            );
+        }
+    }
+}
+
+impl Drop for Drops {
+    fn drop(&mut self) {
+        let rest = self.rest();
+        Self::report(rest);
+    }
 }
 
 /// The serving loop of an open session.
@@ -235,43 +340,56 @@ async fn serve<N: Network, Stream: Read + Write>(
     let mut state = State {
         pending: Vec::with_capacity(SUBSCRIBE_MAXIMUM),
         parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),
+        publishing: false,
+        drops: Drops::default(),
+        held_back: false,
+        fans: 0,
         held: Vec::new(),
     };
     let mut ping = pin!(ping_after::<N>(keep_alive));
     loop {
-        let step = if state.parked.is_empty() {
-            match select3(client.poll_header(), link.commands.receive(), ping.as_mut()).await {
-                Either3::First(header) => {
-                    let header = header.map_err(lost)?;
-                    let event = client.poll_body(header).await.map_err(lost)?;
-                    on_event(link, client, &mut state, event).await?
-                }
-                Either3::Second(command) => {
-                    ping.set(ping_after::<N>(keep_alive));
-                    on_command(link, client, &mut state, command).await?
-                }
-                Either3::Third(()) => {
-                    client.ping().await.map_err(lost)?;
-                    ping.set(ping_after::<N>(keep_alive));
-                    Step::Continue
-                }
+        if !state.parked.is_empty() {
+            unpark(&mut state.parked);
+        }
+        let read = state.parked.is_empty() || state.awaited();
+        let next_header = async {
+            if read {
+                client.poll_header().await
+            } else {
+                pending().await
             }
-        } else {
-            match select3(room(&state.parked), link.commands.receive(), ping.as_mut()).await {
-                Either3::First(()) => {
-                    unpark(&mut state.parked);
-                    Step::Continue
-                }
-                Either3::Second(command) => {
-                    ping.set(ping_after::<N>(keep_alive));
-                    on_command(link, client, &mut state, command).await?
-                }
-                Either3::Third(()) => {
-                    client.ping().await.map_err(lost)?;
-                    ping.set(ping_after::<N>(keep_alive));
-                    Step::Continue
-                }
+        };
+        let room_for_parked = async {
+            if state.parked.is_empty() {
+                pending::<()>().await;
+            } else {
+                room(&state.parked).await;
             }
+        };
+        let step = match select4(
+            next_header,
+            link.commands.receive(),
+            ping.as_mut(),
+            room_for_parked,
+        )
+        .await
+        {
+            Either4::First(header) => {
+                let header = header.map_err(lost)?;
+                let event = client.poll_body(header).await.map_err(lost)?;
+                on_event(link, client, &mut state, event).await?
+            }
+            Either4::Second(command) => {
+                ping.set(ping_after::<N>(keep_alive));
+                on_command(link, client, &mut state, command).await?
+            }
+            Either4::Third(()) => {
+                client.ping().await.map_err(lost)?;
+                ping.set(ping_after::<N>(keep_alive));
+                Step::Continue
+            }
+            // The next turn moves what has room now.
+            Either4::Fourth(()) => Step::Continue,
         };
         if matches!(step, Step::Stop) {
             return Ok(());
@@ -282,24 +400,63 @@ async fn serve<N: Network, Stream: Read + Write>(
 /// The keep-alive timer: due once nothing went out for the interval, never when pings are off.
 async fn ping_after<N: Network>(keep_alive: Duration) {
     if keep_alive.is_zero() {
-        core::future::pending::<()>().await;
+        pending::<()>().await;
     }
     N::sleep(keep_alive).await;
 }
 
-/// Ready once the first parked delivery's queue has room.
-async fn room(parked: &[(MqttMessage, Shared<Queue>)]) {
-    let queue = &parked[0].1;
-    poll_fn(|cx| queue.poll_room(cx)).await;
+/// Ready once the queue of a delivery that may move has room.
+async fn room(parked: &[Parked]) {
+    poll_fn(|cx| {
+        for (at, entry) in parked.iter().enumerate() {
+            if may_move(parked, at) && entry.queue.poll_room(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
-/// Moves the parked deliveries into their queues while they have room.
-fn unpark(parked: &mut Vec<(MqttMessage, Shared<Queue>)>) {
-    while !parked.is_empty() {
-        let (message, queue) = parked.remove(0);
+/// Whether the delivery set aside at `at` may move: none older of its subscription is still
+/// aside, and none of the copies made of it. A delivery reaching its handler before its copies
+/// have their places would free the server to send another, and the copies would have no bound.
+fn may_move(parked: &[Parked], at: usize) -> bool {
+    let (ahead, rest) = parked.split_at(at);
+    let entry = &rest[0];
+    !ahead.iter().any(|older| {
+        Shared::ptr_eq(&older.queue, &entry.queue)
+            || matches!(
+                (older.fan, entry.fan),
+                (Some(Fan::Copy(copied)), Some(Fan::Owner(owned))) if copied == owned
+            )
+    })
+}
+
+/// Moves every set-aside delivery that may move into its queue while the queue has room.
+fn unpark(parked: &mut Vec<Parked>) {
+    let mut at = 0;
+    while at < parked.len() {
+        if !may_move(parked, at) {
+            at += 1;
+            continue;
+        }
+        let Parked {
+            message,
+            queue,
+            fan,
+        } = parked.remove(at);
+        // A refused delivery stays, and keeps the ones behind it in their places.
         if let Err(message) = queue.push(message) {
-            parked.insert(0, (message, queue));
-            return;
+            parked.insert(
+                at,
+                Parked {
+                    message,
+                    queue,
+                    fan,
+                },
+            );
+            at += 1;
         }
     }
 }
@@ -318,7 +475,14 @@ async fn on_event<Stream: Read + Write>(
     event: Event<'static, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>,
 ) -> Result<Step, MqttError> {
     match event {
-        Event::Publish(publish) => deliver(link, client, state, publish).await?,
+        Event::Publish(publish) => {
+            deliver(link, client, state, publish).await?;
+            // While an answer is awaited the reading does not stop, and a socket that always has
+            // a packet would keep the executor's other tasks from running.
+            if mem::take(&mut state.held_back) && state.awaited() {
+                yield_now().await;
+            }
+        }
         Event::Suback(suback) => {
             if let Some(at) = state
                 .pending
@@ -326,6 +490,8 @@ async fn on_event<Stream: Read + Write>(
                 .position(|(packet, _)| *packet == suback.packet_identifier)
             {
                 let (_, request) = state.pending.swap_remove(at);
+                // Before the answer, so the total is logged by the time the subscribe returns.
+                state.end_wait();
                 let answer = if suback.reason_code.is_success() {
                     Ok(())
                 } else {
@@ -429,6 +595,11 @@ async fn deliver<Stream: Read + Write>(
     };
     // A packet that names several subscriptions was sent once for all of them: every other one
     // receives a copy that settles nothing, and the first owns the acknowledgement.
+    let parked = state.parked.len();
+    let fan = packet.filter(|_| !others.is_empty()).map(|_| {
+        state.fans = state.fans.wrapping_add(1);
+        state.fans
+    });
     for queue in others {
         let copy = MqttMessage::new(
             Body::Wire {
@@ -443,7 +614,7 @@ async fn deliver<Stream: Read + Write>(
             qos,
             None,
         );
-        place(state, queue, copy);
+        place(state, queue, copy, fan.map(Fan::Copy));
     }
     let delivery = MqttMessage::new(
         Body::Wire {
@@ -457,8 +628,32 @@ async fn deliver<Stream: Read + Write>(
             packet,
         }),
     );
-    place(state, owner, delivery);
+    place_owner(state, owner, delivery, fan, parked);
     Ok(())
+}
+
+/// Places the delivery that owns the acknowledgement, after its copies: `before` is how many
+/// deliveries were set aside when the first copy was placed, `fan` the number the copies carry.
+#[inline]
+fn place_owner(
+    state: &mut State,
+    queue: &Shared<Queue>,
+    delivery: MqttMessage,
+    fan: Option<u32>,
+    before: usize,
+) {
+    // The copies are in their places before the delivery that holds the server back is in its own.
+    match fan {
+        Some(fan) if state.parked.len() > before => {
+            state.held_back = true;
+            state.parked.push(Parked {
+                message: delivery,
+                queue: Shared::clone(queue),
+                fan: Some(Fan::Owner(fan)),
+            });
+        }
+        _ => place(state, queue, delivery, None),
+    }
 }
 
 /// Hands the held deliveries a new subscription's filter matches to that subscription.
@@ -482,16 +677,38 @@ fn release_held(link: &Shared<Link>, state: &mut State, request: &SubscribeReque
                 });
         });
         match target {
-            Some(queue) => place(state, &queue, message),
+            Some(queue) => place(state, &queue, message, None),
             None => state.held.push(message),
         }
     }
 }
 
-/// Pushes a delivery into its queue, or parks it until the queue has room.
-fn place(state: &mut State, queue: &Shared<Queue>, message: MqttMessage) {
-    if let Err(message) = queue.push(message) {
-        state.parked.push((message, Shared::clone(queue)));
+/// Pushes a delivery into its queue. One that does not fit, or would pass an older one set
+/// aside, is set aside too; a `QoS` 0 one is dropped instead while an answer is awaited.
+#[inline]
+fn place(state: &mut State, queue: &Shared<Queue>, message: MqttMessage, fan: Option<Fan>) {
+    let behind = state
+        .parked
+        .iter()
+        .any(|older| Shared::ptr_eq(&older.queue, queue));
+    // No `Option` in between: the delivery is moved as few times as the queue allows.
+    let message = if behind {
+        message
+    } else {
+        match queue.push(message) {
+            Ok(()) => return,
+            Err(refused) => refused,
+        }
+    };
+    state.held_back = true;
+    if message.qos() == Qos::AtMostOnce && state.awaited() {
+        state.drops.count(queue);
+    } else {
+        state.parked.push(Parked {
+            message,
+            queue: Shared::clone(queue),
+            fan,
+        });
     }
 }
 
@@ -590,6 +807,7 @@ async fn publish_staged<Stream: Read + Write>(
             // The server's receive maximum is full: the runner reads acknowledgements until it
             // frees a place, then sends.
             Err(Refusal::Quota) => {
+                state.publishing = true;
                 let header = client.poll_header().await.map_err(lost)?;
                 let event = client.poll_body(header).await.map_err(lost)?;
                 on_event(link, client, state, event).await?;
@@ -608,6 +826,8 @@ async fn publish_staged<Stream: Read + Write>(
             Ok(()) => break Ok(()),
         }
     };
+    state.publishing = false;
+    state.end_wait();
     slot.staged.lock(|slot| *slot.borrow_mut() = staged);
     slot.done.signal(answer);
     Ok(())
@@ -750,7 +970,130 @@ fn headers_of(
 
 #[cfg(test)]
 mod tests {
+    use ruststream::IncomingMessage;
+
     use super::*;
+
+    fn state() -> State {
+        State {
+            pending: Vec::new(),
+            parked: Vec::new(),
+            publishing: false,
+            drops: Drops::default(),
+            held_back: false,
+            fans: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// A queue with room for one delivery.
+    fn queue(filter: &str) -> Shared<Queue> {
+        Shared::new(Queue::new(filter, 1))
+    }
+
+    fn delivery(payload: &'static str, qos: Qos) -> MqttMessage {
+        let topic = MqttString::from_str("t").ok().and_then(TopicName::new);
+        MqttMessage::new(
+            Body::Wire {
+                topic: topic.expect("a topic"),
+                payload: rust_mqtt::Bytes::Borrowed(payload.as_bytes()),
+            },
+            HeaderMap::new(),
+            qos,
+            None,
+        )
+    }
+
+    fn taken(queue: &Queue) -> Option<String> {
+        queue
+            .try_next()
+            .map(|message| String::from_utf8_lossy(message.payload()).into_owned())
+    }
+
+    #[test]
+    fn a_new_delivery_does_not_pass_one_set_aside() {
+        let (mut state, queue) = (state(), queue("a"));
+        place(&mut state, &queue, delivery("1", Qos::AtLeastOnce), None);
+        place(&mut state, &queue, delivery("2", Qos::AtLeastOnce), None);
+        assert_eq!(taken(&queue).as_deref(), Some("1"));
+        // The queue has room, and the second delivery has not moved into it yet.
+        place(&mut state, &queue, delivery("3", Qos::AtLeastOnce), None);
+        unpark(&mut state.parked);
+        assert_eq!(taken(&queue).as_deref(), Some("2"));
+        unpark(&mut state.parked);
+        assert_eq!(taken(&queue).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn a_full_queue_does_not_hold_back_another() {
+        let mut state = state();
+        let (full, freed) = (queue("full"), queue("freed"));
+        for queue in [&full, &freed] {
+            place(&mut state, queue, delivery("1", Qos::AtLeastOnce), None);
+            place(&mut state, queue, delivery("2", Qos::AtLeastOnce), None);
+        }
+        assert_eq!(taken(&freed).as_deref(), Some("1"));
+        unpark(&mut state.parked);
+        assert_eq!(taken(&freed).as_deref(), Some("2"));
+        assert_eq!(state.parked.len(), 1);
+    }
+
+    #[test]
+    fn the_owner_of_an_acknowledgement_moves_after_its_copies() {
+        let mut state = state();
+        let (owner, copied) = (queue("owner"), queue("copied"));
+        place(
+            &mut state,
+            &copied,
+            delivery("older", Qos::AtLeastOnce),
+            None,
+        );
+        place(
+            &mut state,
+            &copied,
+            delivery("copy", Qos::AtLeastOnce),
+            Some(Fan::Copy(1)),
+        );
+        place_owner(
+            &mut state,
+            &owner,
+            delivery("owner", Qos::AtLeastOnce),
+            Some(1),
+            0,
+        );
+        unpark(&mut state.parked);
+        assert_eq!(taken(&owner), None);
+        assert_eq!(taken(&copied).as_deref(), Some("older"));
+        unpark(&mut state.parked);
+        assert_eq!(taken(&copied).as_deref(), Some("copy"));
+        assert_eq!(taken(&owner).as_deref(), Some("owner"));
+    }
+
+    #[test]
+    fn a_qos_0_delivery_is_dropped_only_while_an_answer_is_awaited() {
+        let (mut state, queue) = (state(), queue("a"));
+        place(&mut state, &queue, delivery("1", Qos::AtMostOnce), None);
+        place(&mut state, &queue, delivery("2", Qos::AtMostOnce), None);
+        assert_eq!((state.parked.len(), state.drops.total), (1, 0));
+        state.publishing = true;
+        place(&mut state, &queue, delivery("3", Qos::AtMostOnce), None);
+        assert_eq!((state.parked.len(), state.drops.total), (1, 1));
+    }
+
+    #[test]
+    fn the_sum_of_dropped_deliveries_is_reported_again_once_it_has_doubled() {
+        let queue = queue("a");
+        let mut drops = Drops::default();
+        assert_eq!(drops.due(), None);
+        let mut reports = Vec::new();
+        for _ in 0..10 {
+            drops.count(&queue);
+            reports.extend(drops.due());
+        }
+        assert_eq!(reports, [1, 2, 4, 8]);
+        assert_eq!(drops.rest(), Some(10));
+        assert_eq!(drops.rest(), None);
+    }
 
     #[test]
     fn a_textual_content_type_sets_the_payload_format_indicator() {

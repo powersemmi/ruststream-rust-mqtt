@@ -88,6 +88,9 @@ A subscription has a queue of 16 deliveries.
 When a queue is full, the runner stops reading the connection until the handler takes one.
 That is the flow control of the crate.
 
+While an answer of the server is awaited, the runner reads on: a `SUBACK` for a subscription, or a free place under the server's receive maximum for a publish.
+A delivery of QoS 1 or 2 that does not fit its queue then waits aside, in order, and a delivery of QoS 0 is dropped and logged.
+
 A publish copies its bytes into one of 8 staging slots and sends the runner a command.
 The slot comes back to the pool when the runner has written the packet.
 The commands wait in a queue of 32, and a sender waits for room when it is full.

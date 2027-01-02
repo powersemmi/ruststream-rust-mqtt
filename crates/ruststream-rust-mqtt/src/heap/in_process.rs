@@ -113,8 +113,8 @@ impl Bus {
 
     /// Opens a subscription and hands it the retained messages its filter matches.
     pub(crate) fn subscribe(self: &Shared<Self>, filter: &MqttFilter) -> MqttSubscriber {
-        let queue = Shared::new(Queue::new(DELIVERIES_PER_SUBSCRIPTION));
         let wire_filter = filter.wire_filter();
+        let queue = Shared::new(Queue::new(&wire_filter, DELIVERIES_PER_SUBSCRIPTION));
         let qos = filter.qos_value();
         let (joined, retained) = self.server.lock(|server| {
             let mut server = server.borrow_mut();

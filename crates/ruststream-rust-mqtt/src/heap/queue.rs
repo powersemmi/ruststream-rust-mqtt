@@ -1,6 +1,7 @@
 //! The queue of one subscription: the runner pushes the deliveries routed to it, and the
 //! subscription's stream takes them.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use core::cell::RefCell;
 use core::task::{Context, Poll};
@@ -14,12 +15,14 @@ use crate::heap::message::MqttMessage;
 
 /// The deliveries of one subscription, waiting for its stream.
 pub(crate) struct Queue {
+    /// The filter of the subscription, as a log line names it.
+    filter: Box<str>,
+    capacity: usize,
     state: Mutex<RawLock, RefCell<State>>,
 }
 
 struct State {
     items: VecDeque<MqttMessage>,
-    capacity: usize,
     reader: WakerRegistration,
     writer: WakerRegistration,
     /// Where the queue is: open, or closed with the error its stream still has to report.
@@ -41,17 +44,29 @@ impl Closed {
 }
 
 impl Queue {
-    /// A queue that holds `capacity` deliveries. The storage is taken here, once.
-    pub(crate) fn new(capacity: usize) -> Self {
+    /// A queue of the subscription on `filter` that holds `capacity` deliveries. The storage is
+    /// taken here, once.
+    pub(crate) fn new(filter: &str, capacity: usize) -> Self {
         Self {
+            filter: filter.into(),
+            capacity,
             state: Mutex::new(RefCell::new(State {
                 items: VecDeque::with_capacity(capacity),
-                capacity,
                 reader: WakerRegistration::new(),
                 writer: WakerRegistration::new(),
                 closed: Closed::Open,
             })),
         }
+    }
+
+    /// The filter of the subscription.
+    pub(crate) fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// How many deliveries the queue holds.
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Adds a delivery, or hands it back when the queue is full. A closed queue drops it.
@@ -61,7 +76,7 @@ impl Queue {
             if !state.closed.is_open() {
                 return Ok(());
             }
-            if state.items.len() == state.capacity {
+            if state.items.len() == self.capacity {
                 return Err(message);
             }
             state.items.push_back(message);
@@ -74,7 +89,7 @@ impl Queue {
     pub(crate) fn poll_room(&self, cx: &Context<'_>) -> Poll<()> {
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
-            if !state.closed.is_open() || state.items.len() < state.capacity {
+            if !state.closed.is_open() || state.items.len() < self.capacity {
                 Poll::Ready(())
             } else {
                 state.writer.register(cx.waker());

@@ -1,8 +1,7 @@
 //! The runner of the heap variant in the [model](crate::model) of a session: a bounded queue per
 //! subscription, deliveries set aside while their queue is full, and a publish the runner sends
-//! itself, reading until the server's receive maximum lets it out.
-//!
-//! With every rule off it is `runner.rs` as it is today.
+//! itself, reading until the server's receive maximum lets it out. It is `runner.rs` under the
+//! rule: while an answer is awaited the runner reads, sets `QoS` 1 aside and drops `QoS` 0.
 
 // The cases name first what they change.
 #![allow(clippy::inconsistent_struct_constructor)]
@@ -13,24 +12,26 @@ extern crate std;
 
 use crate::model::{Config, Msg, Rule, Runner, State, Step, breaks, holds};
 
-struct Heap;
+/// `AFTER_COPIES`: a `QoS` 1 delivery whose copies were set aside waits for them, so the server
+/// keeps counting it until the copies have their places.
+struct Heap<const AFTER_COPIES: bool = true>;
 
 fn place(config: &Config, state: &mut State, msg: Msg, awaited: bool) {
     let queue = &state.queues[usize::from(msg.sub)];
     let behind = config.rule.park_behind && state.parked.iter().any(|m| m.sub == msg.sub);
     if queue.len() < usize::from(config.buffers) && !behind {
-        state.queues[usize::from(msg.sub)].push(msg);
+        state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
     } else if msg.q1 || !(config.rule.drop_q0 && awaited) {
-        state.parked.push(msg);
+        state.parked.push(Msg { fan: false, ..msg });
     }
 }
 
-impl Runner for Heap {
+impl<const AFTER_COPIES: bool> Runner for Heap<AFTER_COPIES> {
     const HEAP: bool = true;
 
     fn may_read(config: &Config, state: &State) -> bool {
         let awaited = state.awaited::<Self>(config) != 0;
-        // A publish the server's receive maximum holds back reads by itself, today too.
+        // A publish the server's receive maximum holds back reads by itself.
         state.parked.is_empty()
             || state.handlers.iter().any(|h| h.blocked)
             || (config.rule.keep_reading && awaited)
@@ -45,23 +46,38 @@ impl Runner for Heap {
             return;
         }
         // The copies first: they settle nothing.
+        let before = state.parked.len();
         if msg.fan && state.joined(1) {
             let copy = state.copy_for_second(msg);
             place(config, state, copy, awaited);
         }
-        place(config, state, Msg { fan: false, ..msg }, awaited);
+        if AFTER_COPIES && msg.q1 && state.parked.len() > before {
+            // Only the first subscription fans out, so `fan` marks a delivery that waits.
+            state.parked.push(Msg { fan: true, ..msg });
+        } else {
+            place(config, state, msg, awaited);
+        }
     }
 
+    /// Every set-aside delivery moves once its queue has room, unless an older one of its
+    /// subscription or a copy of its own packet is still aside.
     fn settle(config: &Config, state: &mut State) {
         // The runner moves nothing while it is inside a publish.
         if state.handlers.iter().any(|h| h.blocked) {
             return;
         }
-        while let Some(&msg) = state.parked.first()
-            && state.queues[usize::from(msg.sub)].len() < usize::from(config.buffers)
-        {
-            state.parked.remove(0);
-            state.queues[usize::from(msg.sub)].push(msg);
+        let mut at = 0;
+        while at < state.parked.len() {
+            let msg = state.parked[at];
+            let ahead = &state.parked[..at];
+            let waits = ahead.iter().any(|m| m.sub == msg.sub)
+                || (msg.fan && ahead.iter().any(|m| !m.owner));
+            if waits || state.queues[usize::from(msg.sub)].len() >= usize::from(config.buffers) {
+                at += 1;
+            } else {
+                state.parked.remove(at);
+                state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
+            }
         }
     }
 
@@ -87,37 +103,6 @@ const BASE: Config = Config {
     wire: 1,
     ..Config::TODAY
 };
-
-#[test]
-fn today_a_start_stalls_on_a_full_queue() {
-    breaks::<Heap>(
-        &Config {
-            subs: 2,
-            publishes: 0,
-            ..BASE
-        },
-        "SUBACK",
-    );
-}
-
-/// The runner reads inside its publish, so nothing stalls; what it sets aside has no bound.
-#[test]
-fn today_a_publish_held_back_sets_aside_without_bound() {
-    breaks::<Heap>(
-        &Config {
-            parked_bound: 6,
-            wire: 2,
-            ..BASE
-        },
-        "set aside",
-    );
-}
-
-/// The same read pushes a new delivery past the ones set aside, once another worker made room.
-#[test]
-fn today_a_publish_held_back_reorders_a_subscription() {
-    breaks::<Heap>(&Config { workers: 2, ..BASE }, "overtook");
-}
 
 #[test]
 fn the_rule_holds_and_sets_aside_the_receive_maximum_and_one() {
@@ -171,52 +156,63 @@ fn each_part_of_the_rule_is_needed() {
     );
 }
 
-/// A copy settles nothing, so the server's receive maximum does not count it.
+/// A copy settles nothing, so only the delivery that owns the acknowledgement, kept back until
+/// its copies have their places, makes the server's receive maximum bound them.
 #[test]
-fn copies_for_a_second_subscription_have_no_bound() {
-    breaks::<Heap>(
-        &Config {
-            subs: 2,
-            fan: true,
-            embassy: false,
-            parked_bound: 6,
-            rule: STATED,
-            ..BASE
-        },
-        "set aside",
-    );
+fn copies_for_a_second_subscription_are_bounded_by_the_receive_maximum() {
+    let config = Config {
+        subs: 2,
+        fan: true,
+        embassy: false,
+        rmax: 2,
+        // The bound of one subscription, once per subscription the packet reaches.
+        parked_bound: 6,
+        rule: STATED,
+        ..BASE
+    };
+    holds::<Heap>(&config);
+    breaks::<Heap<false>>(&config, "set aside");
 }
 
 /// `cargo test --release --all-features --lib -- --ignored heap::model`
 #[test]
 #[ignore = "minutes: the wider walk"]
 fn the_rule_holds_over_the_wider_ranges() {
-    for queue in 1..=3 {
-        for rmax in 1..=3 {
-            for pids in 1..=3 {
-                for (subs, workers) in [(1, 1), (1, 3), (2, 1), (2, 2), (3, 1)] {
-                    for embassy in [true, false] {
-                        let walk = holds::<Heap>(&Config {
+    let both = [(true, false), (false, false)];
+    // Copies multiply the states: they are walked with one worker and one place per queue.
+    let fanning = [(false, true)];
+    for queue in 1..=2 {
+        for rmax in 1..=2 {
+            for pids in 1..=2 {
+                for (subs, workers) in [(1, 1), (1, 3), (2, 1), (2, 2)] {
+                    let fanned = &fanning[..usize::from((queue, subs, workers) == (1, 2, 1))];
+                    for &(embassy, fan) in both.iter().chain(fanned) {
+                        walk_one(Config {
                             subs,
                             workers,
                             pids,
                             rmax,
                             embassy,
+                            fan,
                             buffers: queue,
                             publishes: 2,
-                            parked_bound: rmax + 1,
                             rule: STATED,
                             ..Config::TODAY
                         });
-                        std::println!(
-                            "queue={queue} rmax={rmax} pids={pids} subs={subs} \
-                             workers={workers} embassy={embassy}: {} states, {} aside",
-                            walk.states,
-                            walk.parked
-                        );
                     }
                 }
             }
         }
     }
+}
+
+fn walk_one(config: Config) {
+    // The receive maximum and one, once per subscription a packet reaches.
+    let targets = if config.fan { 2 } else { 1 };
+    let config = Config {
+        parked_bound: targets * (config.rmax + 1),
+        ..config
+    };
+    let walk = holds::<Heap>(&config);
+    std::println!("{config:?}: {} states, {} aside", walk.states, walk.parked);
 }

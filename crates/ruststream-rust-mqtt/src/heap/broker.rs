@@ -205,7 +205,7 @@ async fn open_on_wire(
         return Err(MqttError::NotConnected);
     }
     let wire_filter = filter.wire_filter();
-    let queue = Shared::new(Queue::new(DELIVERIES_PER_SUBSCRIPTION));
+    let queue = Shared::new(Queue::new(&wire_filter, DELIVERIES_PER_SUBSCRIPTION));
     // The route is in place before the server is asked, so a retained message it sends right
     // after its answer finds the queue.
     let joined = link.routes.lock(|routes| {
