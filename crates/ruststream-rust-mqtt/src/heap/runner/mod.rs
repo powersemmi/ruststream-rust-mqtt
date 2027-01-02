@@ -46,11 +46,10 @@ use rust_mqtt::types::{
 };
 use ruststream::diagnostics::warn;
 
-use self::delivery::{Drops, Parked, deliver, poll_room, release_held, unpark};
+use self::delivery::{Drops, Parked, deliver, poll_room, unpark};
 use self::publish::{HeldPublish, try_publish};
 use crate::heap::error::MqttError;
 use crate::heap::link::{Command, Link, Phase, Shared, SubscribeRequest};
-use crate::heap::message::MqttMessage;
 use crate::network::Network;
 use crate::qos::Qos;
 
@@ -250,11 +249,6 @@ struct State<'net> {
     held_back: bool,
     /// The number of the last delivery that went to several subscriptions.
     fans: u32,
-    /// `QoS` 1 and 2 deliveries no subscription takes yet: a persistent session's server sends
-    /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
-    /// wait, unacknowledged, for the subscription that takes them; the server's receive maximum
-    /// bounds how many there are.
-    held: Vec<MqttMessage>,
 }
 
 /// A SUBSCRIBE on its way.
@@ -356,7 +350,6 @@ async fn serve<N: Network, Stream: Read + Write>(
         stopping: false,
         held_back: false,
         fans: 0,
-        held: Vec::new(),
     };
     let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
     // A shutdown refuses the held publish itself, so only a failure leaves one here.
@@ -497,7 +490,7 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
             }
             Either4::Third(Command::Subscribe(request)) => {
                 ping.set(rearm());
-                subscribe::<N, _>(link, client, state, keep_alive, request).await?;
+                subscribe::<N, _>(client, state, keep_alive, request).await?;
                 continue;
             }
             Either4::Third(Command::Shutdown) => return Ok(()),
@@ -628,7 +621,6 @@ async fn acknowledge<Stream: Read + Write>(
 
 /// Sends a handle's SUBSCRIBE and starts the wait for its SUBACK.
 async fn subscribe<'net, N: Network + 'net, Stream: Read + Write>(
-    link: &Shared<Link>,
     client: &mut Session<Stream>,
     state: &mut State<'net>,
     keep_alive: Duration,
@@ -651,7 +643,6 @@ async fn subscribe<'net, N: Network + 'net, Stream: Read + Write>(
         .subscription_identifier(identifier);
     match client.subscribe(filter, &options).await {
         Ok(packet) => {
-            release_held(link, state, &request);
             let deadline = (!keep_alive.is_zero()).then(|| {
                 Box::pin(N::sleep(keep_alive)) as Pin<Box<dyn Future<Output = ()> + 'net>>
             });

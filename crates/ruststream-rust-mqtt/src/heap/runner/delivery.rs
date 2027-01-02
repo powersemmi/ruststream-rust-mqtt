@@ -4,7 +4,6 @@
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::mem;
 use core::task::{Context, Poll};
 
 use embedded_io_async::{Read, Write};
@@ -16,7 +15,7 @@ use ruststream::diagnostics::warn;
 
 use super::{SUBSCRIPTION_IDENTIFIERS, Session, State, USER_PROPERTIES, acknowledge_unrouted};
 use crate::heap::error::MqttError;
-use crate::heap::link::{Link, Shared, SubscribeRequest};
+use crate::heap::link::{Link, Shared};
 use crate::heap::message::{Acker, Body, MqttMessage};
 use crate::heap::queue::Queue;
 use crate::qos::Qos;
@@ -188,18 +187,19 @@ pub(super) async fn deliver<Stream: Read + Write>(
     );
 
     let mut targets = heapless::Vec::<Shared<Queue>, SUBSCRIPTION_IDENTIFIERS>::new();
-    link.routes.lock(|routes| {
-        routes
-            .borrow_mut()
-            .reach(&identifiers, topic.as_ref().as_str(), |_, queue| {
-                let _ = targets.push(Shared::clone(queue));
-            });
-    });
-    let Some((owner, others)) = targets.split_first() else {
+    let parts = link.routes.lock(|routes| {
+        let mut routes = routes.borrow_mut();
+        routes.reach(&identifiers, topic.as_ref().as_str(), |_, queue| {
+            let _ = targets.push(Shared::clone(queue));
+        });
+        if !targets.is_empty() {
+            return Some((topic, message, headers));
+        }
         // A `QoS` 0 delivery nobody takes is gone, as at-most-once allows; an acknowledged one
-        // waits for its subscription.
+        // waits for its subscription. It is held under the lock that found no route, so a route
+        // that joins finds it.
         if let Some(packet) = packet {
-            state.held.push(MqttMessage::new(
+            routes.hold(MqttMessage::new(
                 Body::Wire {
                     topic,
                     payload: message,
@@ -212,6 +212,10 @@ pub(super) async fn deliver<Stream: Read + Write>(
                 }),
             ));
         }
+        None
+    });
+    let (Some((topic, message, headers)), Some((owner, others))) = (parts, targets.split_first())
+    else {
         return Ok(());
     };
     // A packet that names several subscriptions was sent once for all of them: every other one
@@ -274,33 +278,6 @@ fn place_owner(
             });
         }
         _ => place(state, queue, delivery, None),
-    }
-}
-
-/// Hands the held deliveries a new subscription's filter matches to that subscription.
-pub(super) fn release_held(link: &Shared<Link>, state: &mut State<'_>, request: &SubscribeRequest) {
-    if state.held.is_empty() {
-        return;
-    }
-    let filter = crate::heap::routes::plain_filter(&request.wire_filter);
-    let held = mem::take(&mut state.held);
-    for message in held {
-        if !crate::topic::matches(message.topic(), filter) {
-            state.held.push(message);
-            continue;
-        }
-        let mut target = None;
-        link.routes.lock(|routes| {
-            routes
-                .borrow_mut()
-                .reach(&[request.identifier], message.topic(), |_, queue| {
-                    target = Some(Shared::clone(queue));
-                });
-        });
-        match target {
-            Some(queue) => place(state, &queue, message, None),
-            None => state.held.push(message),
-        }
     }
 }
 
@@ -386,7 +363,6 @@ mod tests {
             stopping: false,
             held_back: false,
             fans: 0,
-            held: Vec::new(),
         }
     }
 

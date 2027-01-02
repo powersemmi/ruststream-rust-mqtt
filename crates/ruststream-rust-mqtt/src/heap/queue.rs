@@ -76,13 +76,20 @@ impl Queue {
             if !state.closed.is_open() {
                 return Ok(());
             }
-            if state.items.len() == self.capacity {
+            if state.items.len() >= self.capacity {
                 return Err(message);
             }
             state.items.push_back(message);
             state.reader.wake();
             Ok(())
         })
+    }
+
+    /// Adds a delivery that waited for the subscription. The server's receive maximum bounds
+    /// these, so they may stand past the capacity.
+    pub(crate) fn push_held(&self, message: MqttMessage) {
+        self.state
+            .lock(|state| state.borrow_mut().items.push_back(message));
     }
 
     /// Ready once the queue has room for one more delivery, or once it closed.

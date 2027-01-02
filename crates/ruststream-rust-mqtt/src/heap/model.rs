@@ -99,7 +99,7 @@ const STATED: Rule = Rule {
     handler_q0: None,
     buffer_q0: None,
     reserve_id: false,
-    release_at_join: false,
+    release_at_join: true,
 };
 
 /// One place in a queue, and a receive maximum of two.
@@ -201,11 +201,11 @@ fn a_lost_answer_ends_the_session_by_the_deadline() {
     }
 }
 
-/// The runner releases held deliveries as it writes the SUBSCRIBE, while the route is in the table
-/// from the join: on a session resumed after a lost connection a newer delivery read in between
-/// passes them. Released at the join, the rule holds across the loss.
+/// Held deliveries go to their queue in the step that puts the route into the table, so on a
+/// session resumed after a lost connection no newer one passes them. Released any later, at the
+/// SUBSCRIBE, one read in between does.
 #[test]
-fn a_resumed_session_overtakes_held_deliveries_released_at_the_subscribe() {
+fn a_resumed_session_keeps_the_order_of_held_deliveries() {
     for (subs, workers) in [(1, 1), (1, 2), (2, 1)] {
         let config = Config {
             subs,
@@ -215,21 +215,24 @@ fn a_resumed_session_overtakes_held_deliveries_released_at_the_subscribe() {
             rule: STATED,
             ..BASE
         };
-        breaks::<Heap>(&config, "overtook");
-        holds::<Heap>(&Config {
-            rule: Rule {
-                release_at_join: true,
-                ..STATED
+        holds::<Heap>(&config);
+        breaks::<Heap>(
+            &Config {
+                rule: Rule {
+                    release_at_join: false,
+                    ..STATED
+                },
+                ..config
             },
-            ..config
-        });
+            "overtook",
+        );
     }
 }
 
 /// Walked with one or two places per queue, receive maximum 1 and 2, one and two packet
 /// identifiers, over (subscriptions, workers) (1, 1), (1, 3), (2, 1) and (2, 2), the last at one
 /// place and receive maximum 1 only; the fanning packet at (2, 1), one place, and not at receive
-/// maximum 2 with two identifiers. 55 configurations end in 135 s under 3 GB on a 12-thread
+/// maximum 2 with two identifiers. 55 configurations end in 161 s under 3 GB on a 12-thread
 /// x86-64.
 ///
 /// `cargo test --release --all-features --lib -- --ignored heap::model`
