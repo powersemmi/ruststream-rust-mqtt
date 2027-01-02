@@ -204,6 +204,14 @@ fn keep_alive(interval: Duration) -> KeepAlive {
     NonZero::new(seconds).map_or(KeepAlive::Infinite, KeepAlive::Seconds)
 }
 
+/// The interval of a keep-alive, zero where there is none.
+fn interval(keep_alive: KeepAlive) -> Duration {
+    match keep_alive {
+        KeepAlive::Infinite => Duration::ZERO,
+        KeepAlive::Seconds(seconds) => Duration::from_secs(seconds.get().into()),
+    }
+}
+
 /// How long the server keeps the session after the connection ends.
 fn session_expiry(expiry: Duration) -> SessionExpiryInterval {
     let seconds = u32::try_from(expiry.as_secs()).unwrap_or(u32::MAX);
@@ -336,7 +344,8 @@ async fn serve<N: Network, Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
 ) -> Result<(), MqttError> {
-    let keep_alive = link.config.keep_alive_interval();
+    // The server may have named another in its CONNACK, and then it counts the silence by it.
+    let keep_alive = interval(client.shared_config().keep_alive);
     let mut state = State {
         pending: Vec::with_capacity(SUBSCRIBE_MAXIMUM),
         parked: Vec::with_capacity(SUBSCRIPTION_IDENTIFIERS),

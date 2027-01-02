@@ -85,7 +85,8 @@ impl MqttConfig {
     }
 
     /// The keep-alive interval, in whole seconds: the runner pings the server when nothing else
-    /// went out for that long. Zero turns pings off. The default is 60 seconds.
+    /// went out for that long. Zero turns pings off. The default is 60 seconds. A server may name
+    /// another interval in its answer to the connection, and that one then counts.
     pub const fn keep_alive(mut self, keep_alive: Duration) -> Self {
         self.keep_alive = keep_alive;
         self

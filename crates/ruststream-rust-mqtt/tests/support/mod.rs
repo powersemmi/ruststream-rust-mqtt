@@ -8,6 +8,7 @@ use std::env;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream as Socket};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 use embedded_io_adapters::tokio_1::FromTokio;
@@ -118,6 +119,30 @@ pub(crate) fn scripted_server(topic: &'static str, count: u32, reason: u8) -> St
     let address = listener.local_addr().expect("its address").to_string();
     thread::spawn(move || script(&listener, topic, count, reason));
     address
+}
+
+/// A server that names `keep_alive` seconds as the session's keep-alive in its CONNACK, and then
+/// says which packet came within `patience`: its type byte, or `None` if none did. Returns its
+/// address and that answer.
+pub(crate) fn keep_alive_server(
+    keep_alive: u16,
+    patience: Duration,
+) -> (String, Receiver<Option<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address").to_string();
+    let (said, heard) = channel();
+    thread::spawn(move || -> io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        read_packet(&mut stream)?;
+        let [high, low] = keep_alive.to_be_bytes();
+        stream.write_all(&[0x20, 6, 0, 0, 3, 0x13, high, low])?;
+        stream.set_read_timeout(Some(patience))?;
+        let _ = said.send(read_packet(&mut stream).ok().map(|(kind, _)| kind));
+        stream.set_read_timeout(None)?;
+        while read_packet(&mut stream).is_ok() {}
+        Ok(())
+    });
+    (address, heard)
 }
 
 /// One packet: its type byte and its body.
