@@ -68,8 +68,31 @@ pub struct MqttMessage<
 > {
     #[cfg(feature = "testing")]
     _counted: Option<crate::fixed::testing::Counted<MESSAGES, PACKET, SUBSCRIPTIONS>>,
-    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
     inbound: Delivery<PACKET>,
+    // Declared after `inbound`: fields drop in this order, and the buffer has to be free before
+    // the place is. An executor of higher priority that runs between the two would otherwise hand
+    // out the next `QoS` 0 delivery while this one still holds its buffer.
+    place: Place<MESSAGES, PACKET, SUBSCRIPTIONS>,
+}
+
+/// The broker of a delivery, and the place in the handlers' `QoS` 0 share that the delivery
+/// holds until it drops.
+struct Place<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> {
+    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    // The buffer no longer tells by the time this drops.
+    qos0: bool,
+}
+
+impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Drop
+    for Place<MESSAGES, PACKET, SUBSCRIPTIONS>
+{
+    fn drop(&mut self) {
+        if self.qos0 {
+            self.link
+                .table
+                .lock(|table| table.borrow_mut().release_qos0());
+        }
+    }
 }
 
 impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> fmt::Debug
@@ -96,7 +119,10 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             _counted: inbound
                 .counted
                 .then(|| crate::fixed::testing::Counted::new(link)),
-            link,
+            place: Place {
+                link,
+                qos0: inbound.qos == Qos::AtMostOnce,
+            },
             inbound,
         }
     }
@@ -117,7 +143,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     /// Hands the settlement to the transport.
     async fn settle(self) -> Result<(), AckError> {
         let (packet, qos, session) = (self.inbound.packet, self.inbound.qos, self.inbound.session);
-        let link = self.link;
+        let link = self.place.link;
         // The buffer goes back before the acknowledgement waits for room in the runner's queue,
         // so a full queue never holds a buffer the runner needs to read with.
         drop(self);
@@ -142,18 +168,6 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             }
             #[cfg(feature = "testing")]
             Some(Mode::InProcess) => Ok(()),
-        }
-    }
-}
-
-impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Drop
-    for MqttMessage<MESSAGES, PACKET, SUBSCRIPTIONS>
-{
-    fn drop(&mut self) {
-        if self.inbound.qos == Qos::AtMostOnce {
-            self.link
-                .table
-                .lock(|table| table.borrow_mut().release_qos0());
         }
     }
 }
@@ -197,5 +211,78 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Par
 {
     fn partition_key(&self) -> Option<&[u8]> {
         IncomingMessage::partition_key(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::task::Wake;
+
+    use spin::RwLock;
+    use static_cell::ConstStaticCell;
+
+    use super::*;
+    use crate::fixed::state::{Inbound, MqttState, Name};
+
+    /// Looks at the buffer of the delivery from inside the wake that gives its place back, as an
+    /// executor of higher priority would.
+    struct Looks {
+        buffer: &'static RwLock<Inbound<128>>,
+        readers: AtomicUsize,
+    }
+
+    impl Wake for Looks {
+        fn wake(self: Arc<Self>) {
+            self.readers
+                .store(self.buffer.reader_count(), Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn the_buffer_of_a_qos0_delivery_is_free_before_its_place_is() {
+        static STATE: ConstStaticCell<MqttState<3, 128, 1>> =
+            ConstStaticCell::new(MqttState::new());
+        let link = STATE.take().split();
+        let held = link
+            .table
+            .lock(|table| {
+                table
+                    .borrow_mut()
+                    .join(Name::Static("a"), None, Qos::AtMostOnce)
+            })
+            .expect("the table has room")
+            .held;
+        let inbound = link
+            .free_buffer()
+            .expect("every buffer is free")
+            .downgrade();
+        let buffer = link.lock_of(&inbound);
+        link.table
+            .lock(|table| table.borrow_mut().push(held.index, inbound));
+        let inbound = link
+            .table
+            .lock(|table| table.borrow_mut().try_next(held))
+            .expect("the delivery waits");
+        let message = MqttMessage::new(inbound, link);
+
+        let looks = Arc::new(Looks {
+            buffer,
+            readers: AtomicUsize::new(usize::MAX),
+        });
+        let waker = Waker::from(Arc::clone(&looks));
+        let next = link.table.lock(|table| {
+            table
+                .borrow_mut()
+                .poll_next(held, &Context::from_waker(&waker))
+        });
+        assert!(matches!(next, Poll::Pending));
+
+        drop(message);
+        assert_eq!(looks.readers.load(Ordering::Relaxed), 0);
     }
 }
