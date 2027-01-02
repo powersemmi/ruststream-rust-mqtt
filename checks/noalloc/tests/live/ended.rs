@@ -1,8 +1,9 @@
-//! What a session that ended tells the service: the outcome of the publish whose write failed, and
-//! the subscription streams that closed under the app.
+//! What a session that ended tells the service: the outcome of the publish whose write failed, what
+//! the callers still waiting hear, and the subscription streams that closed under the app.
 
 use core::pin::pin;
 use core::task::Poll;
+use core::time::Duration;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,10 @@ use embedded_io_adapters::tokio_1::FromTokio;
 use embedded_io_async::{ErrorType, Read, Write};
 use futures::poll;
 use ruststream::runtime::{Control, EmbeddedApp, HandlerOutcome, Health, Mounts};
-use ruststream::{Broker, Deserialized, OutgoingMessage, PublishPolicy, Publisher, subscriber};
+use ruststream::{
+    Broker, ConnectedBroker, Deserialized, OutgoingMessage, PublishPolicy, Publisher,
+    SubscriptionSource, subscriber,
+};
 use ruststream_rust_mqtt::{
     MqttBroker, MqttConfig, MqttError, MqttPublish, MqttTopic, Network, Qos,
 };
@@ -69,7 +73,7 @@ impl Network for Breaking {
             .ok_or_else(|| io::ErrorKind::ConnectionRefused.into())
     }
 
-    async fn sleep(duration: core::time::Duration) {
+    async fn sleep(duration: Duration) {
         tokio::time::sleep(duration).await;
     }
 }
@@ -108,6 +112,92 @@ async fn a_publish_whose_write_failed_has_an_unknown_outcome() {
     assert_eq!(
         error.into_error(),
         MqttError::Connection("a write failed: the outcome of the publish is unknown")
+    );
+}
+
+/// A broker over a stream in memory whose server grants one `QoS` 1 publish at a time, with no
+/// keep-alive, so nothing but the test ends a wait.
+macro_rules! patient {
+    ($runner:ident, $server:ident, $connected:ident) => {
+        let (stream, mut $server) = duplex(16 * 1024);
+        let config = MqttConfig::new("mqtt://server:1883")
+            .client_id("ended")
+            .keep_alive(Duration::ZERO);
+        let (broker, runner) = MqttBroker::new(state::<4, 128, 4>(), config);
+        let mut $runner = pin!(runner.run(Wired(Some(stream))));
+        $server
+            .write_all(&[0x20, 6, 0, 0, 3, 0x21, 0, 1])
+            .await
+            .expect("the CONNACK");
+        let $connected =
+            drive!($runner, broker.connect(), "the broker connects").expect("the broker connects");
+        sent(&mut $server).await;
+    };
+}
+
+#[tokio::test]
+async fn a_shutdown_gets_through_to_a_publish_that_waits() {
+    patient!(runner, server, connected);
+    let publisher = MqttPublish::default()
+        .qos(Qos::AtLeastOnce)
+        .pair(&connected)
+        .await
+        .expect("the policy pairs");
+    let message = || OutgoingMessage::new("r", b"x".as_slice());
+    drive!(
+        runner,
+        publisher.publish(message(), None),
+        "the first leaves"
+    )
+    .expect("it leaves");
+    let mut held = pin!(publisher.publish(message(), None));
+    assert!(poll!(&mut held).is_pending());
+    assert!(poll!(&mut runner).is_pending());
+
+    let mut closing = pin!(connected.shutdown());
+    let mut steps = 0;
+    let (mut closed, mut refused) = (None, None);
+    // The runner ends its run once the connection is shut down, so both callers are polled beside
+    // it until they have their answers.
+    while closed.is_none() || refused.is_none() {
+        assert!(poll!(&mut runner).is_pending());
+        if closed.is_none()
+            && let Poll::Ready(output) = poll!(&mut closing)
+        {
+            closed = Some(output);
+        }
+        if refused.is_none()
+            && let Poll::Ready(output) = poll!(&mut held)
+        {
+            refused = Some(output);
+        }
+        steps += 1;
+        assert!(steps < STEPS, "the shutdown never gets through");
+        tokio::task::yield_now().await;
+    }
+    closed.expect("answered").expect("the session ends cleanly");
+    let refused = refused
+        .expect("answered")
+        .expect_err("it was never written");
+    assert_eq!(refused.into_error(), MqttError::NotConnected);
+}
+
+#[tokio::test]
+async fn a_connection_lost_before_a_suback_fails_the_subscription() {
+    patient!(runner, server, connected);
+    {
+        let mut opening = pin!(MqttTopic::new("a").subscribe(&connected));
+        assert!(poll!(&mut opening).is_pending());
+        assert!(poll!(&mut runner).is_pending());
+        assert_eq!(sent(&mut server).await.0, 0x82, "the SUBSCRIBE");
+        drop(server);
+        let refused = drive!(runner, opening, "the start fails").expect_err("no SUBACK came");
+        assert_eq!(refused, MqttError::NotConnected);
+    }
+    let closed = drive!(runner, connected.shutdown(), "the shutdown answers");
+    assert_eq!(
+        closed.expect_err("the session was lost"),
+        MqttError::Connection("the server closed the connection")
     );
 }
 
