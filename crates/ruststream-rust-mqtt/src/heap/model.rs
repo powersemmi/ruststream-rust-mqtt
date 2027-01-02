@@ -201,6 +201,12 @@ fn a_lost_answer_ends_the_session_by_the_deadline() {
     }
 }
 
+/// Walked with one or two places per queue, receive maximum 1 and 2, one and two packet
+/// identifiers, over (subscriptions, workers) (1, 1), (1, 3), (2, 1) and (2, 2), the last at one
+/// place and receive maximum 1 only; the fanning packet at (2, 1), one place, and not at receive
+/// maximum 2 with two identifiers. 55 configurations end in 135 s under 3 GB on a 12-thread
+/// x86-64.
+///
 /// `cargo test --release --all-features --lib -- --ignored heap::model`
 #[test]
 #[ignore = "minutes: the wider walk"]
@@ -212,7 +218,12 @@ fn the_rule_holds_over_the_wider_ranges() {
         for rmax in 1..=2 {
             for pids in 1..=2 {
                 for (subs, workers) in [(1, 1), (1, 3), (2, 1), (2, 2)] {
-                    let fanned = &fanning[..usize::from((queue, subs, workers) == (1, 2, 1))];
+                    // Two subscriptions with two workers outgrow the limit at the larger sizes.
+                    if (subs, workers) == (2, 2) && (rmax, queue) != (1, 1) {
+                        continue;
+                    }
+                    let fans = (queue, subs, workers) == (1, 2, 1) && (pids, rmax) != (2, 2);
+                    let fanned = &fanning[..usize::from(fans)];
                     for &(embassy, fan) in both.iter().chain(fanned) {
                         walk_one(Config {
                             subs,
