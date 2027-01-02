@@ -226,6 +226,7 @@ async fn a_connection_lost_behind_a_backlog_ends_the_pending_subscription() {
 /// A publisher that finds every packet identifier taken wakes a runner that stopped reading: the
 /// answer it waits for stands behind the deliveries that fill the memory.
 #[tokio::test]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_publisher_waiting_for_an_identifier_makes_the_runner_read_on() {
     session!(4, 1 => runner, server, connected);
     let _first = open!(runner, server, connected, "a", Qos::AtMostOnce);
@@ -264,6 +265,7 @@ async fn a_publisher_waiting_for_an_identifier_makes_the_runner_read_on() {
 /// A publish given up while it waited for an identifier is no longer waited for: a full memory
 /// stops the reading again, and nothing is dropped.
 #[tokio::test]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_publish_given_up_stops_counting_as_waiting() {
     session!(4, 1 => runner, server, connected);
     let mut subscriber = open!(runner, server, connected, "a", Qos::AtMostOnce);

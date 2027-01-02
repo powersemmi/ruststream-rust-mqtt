@@ -79,6 +79,7 @@ impl Network for Breaking {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_publish_whose_write_failed_has_an_unknown_outcome() {
     let (stream, mut server) = duplex(16 * 1024);
     let broken = Arc::new(AtomicBool::new(false));
@@ -136,6 +137,7 @@ macro_rules! patient {
 }
 
 #[tokio::test]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_shutdown_gets_through_to_a_publish_that_waits() {
     patient!(runner, server, connected);
     let publisher = MqttPublish::default()

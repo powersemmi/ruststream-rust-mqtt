@@ -103,6 +103,7 @@ async fn a_subscription_opens_while_another_is_flooded_without_a_heap() {
 
 /// Replies at `QoS` 1 to a flood go on past the window of identifiers, while the memory is full:
 /// the runner reads on for the PUBACK a publisher waits for.
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn replies_under_a_flood(workers: usize, name: &str) {
     let Some(url) = stand() else { return };
     let flooded = topic(name);

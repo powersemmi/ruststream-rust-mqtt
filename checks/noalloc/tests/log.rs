@@ -118,6 +118,7 @@ async fn a_wait_that_drops_says_so_once_and_sums_up() {
 }
 
 #[tokio::test]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_lost_session_counts_the_publishes_left_unacknowledged() {
     capture();
 

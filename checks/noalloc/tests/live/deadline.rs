@@ -215,6 +215,7 @@ async fn the_servers_keep_alive_limits_the_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn without_a_keep_alive_the_wait_has_no_limit() {
     connect!(config().keep_alive(Duration::ZERO), connack(1) => runner, server, connected);
     unanswered!(runner, server, connected => opening);
@@ -230,6 +231,7 @@ async fn without_a_keep_alive_the_wait_has_no_limit() {
 /// A publish that waits for an identifier was never written, and says so; the session ends with
 /// what it waited for. Deliveries do not extend the wait.
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_publish_waiting_for_an_identifier_is_not_sent() {
     connect!(config(), connack(1) => runner, server, connected);
     let _subscriber = {
@@ -280,6 +282,7 @@ async fn a_publish_waiting_for_an_identifier_is_not_sent() {
 
 /// Each acknowledgement starts the wait of the publishes behind it anew.
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn each_acknowledgement_starts_the_wait_anew() {
     connect!(config(), connack(1) => runner, server, connected);
     let publisher = publisher(&connected, Qos::AtLeastOnce).await;
@@ -312,6 +315,7 @@ async fn each_acknowledgement_starts_the_wait_anew() {
 
 /// A `PUBREC` frees no identifier, and starts the wait anew as a `PUBACK` does.
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_pubrec_starts_the_wait_anew() {
     connect!(config(), connack(1) => runner, server, connected);
     let publisher = publisher(&connected, Qos::ExactlyOnce).await;
@@ -340,6 +344,7 @@ async fn a_pubrec_starts_the_wait_anew() {
 
 /// Pings go on while a publish waits.
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn pings_go_on_while_a_publish_waits() {
     connect!(config(), connack(1) => runner, server, connected);
     let publisher = publisher(&connected, Qos::AtLeastOnce).await;
@@ -360,6 +365,7 @@ async fn pings_go_on_while_a_publish_waits() {
 
 /// A subscription that waits for an identifier fails with what the session waited for.
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // The publish here is `Publisher::publish`, the trait method itself.
 async fn a_subscription_waiting_for_an_identifier_reports_the_missing_answer() {
     connect!(config(), connack(1) => runner, server, connected);
     let publisher = publisher(&connected, Qos::AtLeastOnce).await;
