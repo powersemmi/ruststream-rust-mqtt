@@ -155,7 +155,10 @@ impl Link {
             queue.close(error.cloned());
         }
         for slot in &self.slots {
-            slot.done.signal(Err(MqttError::NotConnected));
+            // A publish the runner answered keeps its answer, which says what became of it.
+            if !slot.done.signaled() {
+                slot.done.signal(Err(MqttError::NotConnected));
+            }
         }
     }
 }

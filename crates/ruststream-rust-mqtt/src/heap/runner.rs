@@ -10,6 +10,10 @@
 //! publish) the runner reads on: what does not fit is set aside at `QoS` 1 and 2, where the
 //! receive maximum bounds it, and dropped at `QoS` 0. After each of these the runner yields, so
 //! the executor's other tasks run while the socket always has a packet to read.
+//!
+//! An answer may never come: a server whose queue to the client is full drops it. So each wait
+//! is limited to the keep-alive interval, and past it the session ends. A SUBACK counts from its
+//! SUBSCRIBE; a publish held back counts anew from every acknowledgement that arrives.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -19,11 +23,11 @@ use core::fmt;
 use core::future::{pending, poll_fn};
 use core::mem;
 use core::num::NonZero;
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use core::time::Duration;
 
-use embassy_futures::select::{Either4, select4};
+use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_futures::yield_now;
 use embedded_io_async::{Read, Write};
 use rust_mqtt::buffer::AllocBuffer;
@@ -34,6 +38,7 @@ use rust_mqtt::client::options::{
 };
 use rust_mqtt::client::{Client, MqttError as ClientError};
 use rust_mqtt::config::{KeepAlive, SessionExpiryInterval};
+use rust_mqtt::session::LocalPublishState;
 use rust_mqtt::types::{
     IdentifiedQoS, MqttBinary, MqttString, MqttStringPair, PacketIdentifier, ReasonCode,
     TopicFilter, TopicName, VarByteInt,
@@ -231,9 +236,9 @@ enum Step {
 }
 
 /// What the runner keeps between the steps of one session.
-struct State {
-    /// Subscribes the server has not answered yet, by packet identifier.
-    pending: Vec<(PacketIdentifier, Shared<SubscribeRequest>)>,
+struct State<'net> {
+    /// Subscribes the server has not answered yet.
+    pending: Vec<Pending<'net>>,
     /// Deliveries routed to a full queue, oldest first. Unless an answer is awaited, the runner
     /// reads nothing more until they are in.
     parked: Vec<Parked>,
@@ -252,7 +257,62 @@ struct State {
     held: Vec<MqttMessage>,
 }
 
-impl State {
+/// A SUBSCRIBE on its way.
+struct Pending<'net> {
+    packet: PacketIdentifier,
+    request: Shared<SubscribeRequest>,
+    /// Ready once the SUBACK is overdue; `None` without a keep-alive. Boxed, since each
+    /// SUBSCRIBE counts from its own sending and they are sent as the app starts.
+    deadline: Option<Pin<Box<dyn Future<Output = ()> + 'net>>>,
+}
+
+impl State<'_> {
+    /// The SUBSCRIBE whose SUBACK is overdue.
+    fn poll_overdue(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
+        for (at, pending) in self.pending.iter_mut().enumerate() {
+            if let Some(deadline) = &mut pending.deadline
+                && deadline.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(at);
+            }
+        }
+        Poll::Pending
+    }
+
+    /// What the session waits for besides packets and commands: an overdue SUBACK, or room for
+    /// a delivery set aside.
+    fn poll_due(&mut self, cx: &mut Context<'_>) -> Poll<Due> {
+        if let Poll::Ready(at) = self.poll_overdue(cx) {
+            return Poll::Ready(Due::Overdue(at));
+        }
+        if !self.parked.is_empty() && poll_room(&self.parked, cx).is_ready() {
+            return Poll::Ready(Due::Room);
+        }
+        Poll::Pending
+    }
+
+    /// Answers the overdue SUBSCRIBE, and gives the error its wait ends the session with.
+    fn give_up(&mut self, at: usize, waited: Duration) -> MqttError {
+        let request = self.pending.swap_remove(at).request;
+        let error = MqttError::NoAnswer {
+            awaited: format!("SUBACK for {:?}", request.wire_filter),
+            waited,
+        };
+        request.done.signal(Err(error.clone()));
+        error
+    }
+
+    /// Answers every SUBSCRIBE still on its way: the session is over.
+    fn refuse_pending(&mut self, ended: Option<&MqttError>) {
+        let reason = ended.map_or_else(|| MqttError::NotConnected.to_string(), ToString::to_string);
+        for pending in self.pending.drain(..) {
+            pending.request.done.signal(Err(MqttError::Subscribe {
+                filter: pending.request.wire_filter.clone(),
+                reason: reason.clone(),
+            }));
+        }
+    }
+
     /// Whether somebody waits for an answer that only a read can bring.
     const fn awaited(&self) -> bool {
         self.publishing || !self.pending.is_empty()
@@ -339,7 +399,7 @@ impl Drop for Drops {
     }
 }
 
-/// The serving loop of an open session.
+/// The serving loop of an open session, and what it owes when it ends.
 async fn serve<N: Network, Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
@@ -355,7 +415,53 @@ async fn serve<N: Network, Stream: Read + Write>(
         fans: 0,
         held: Vec::new(),
     };
-    let mut ping = pin!(ping_after::<N>(keep_alive));
+    let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
+    report_unacknowledged(client);
+    state.refuse_pending(ended.as_ref().err());
+    ended
+}
+
+/// Says how many publishes the session leaves without the server's acknowledgement. Their
+/// publishers were answered when they were written, so nothing else tells of them.
+fn report_unacknowledged<Stream: Read + Write>(client: &Session<Stream>) {
+    let publishes = &client.session().outbound_publishes;
+    let qos1 = publishes
+        .iter()
+        .filter(|(_, state)| {
+            matches!(
+                state,
+                LocalPublishState::DuePublishAtLeastOnce | LocalPublishState::AwaitAck
+            )
+        })
+        .count();
+    if !publishes.is_empty() {
+        warn!(
+            target: "ruststream::rust_mqtt",
+            unacknowledged = publishes.len(),
+            qos1,
+            qos2 = publishes.len() - qos1,
+            "the MQTT session ended with publishes the server has not acknowledged: it may have them"
+        );
+    }
+}
+
+/// What ends a wait besides a packet, a command and the ping timer.
+enum Due {
+    /// The SUBACK of this pending SUBSCRIBE is overdue.
+    Overdue(usize),
+    /// A delivery set aside has room in its queue.
+    Room,
+}
+
+/// Serves packets, commands and timers until a shutdown or a failure.
+async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
+    link: &Shared<Link>,
+    client: &mut Session<Stream>,
+    state: &mut State<'net>,
+    keep_alive: Duration,
+) -> Result<(), MqttError> {
+    let rearm = || ping_after::<N>(keep_alive);
+    let mut ping = pin!(rearm());
     loop {
         if !state.parked.is_empty() {
             unpark(&mut state.parked);
@@ -368,37 +474,46 @@ async fn serve<N: Network, Stream: Read + Write>(
                 pending().await
             }
         };
-        let room_for_parked = async {
-            if state.parked.is_empty() {
-                pending::<()>().await;
-            } else {
-                room(&state.parked).await;
-            }
-        };
+        // The deadlines come first: a socket that always has a packet must not outlast them.
         let step = match select4(
+            poll_fn(|cx| state.poll_due(cx)),
             next_header,
             link.commands.receive(),
             ping.as_mut(),
-            room_for_parked,
         )
         .await
         {
-            Either4::First(header) => {
+            // The next turn moves what has room now.
+            Either4::First(Due::Room) => Step::Continue,
+            Either4::First(Due::Overdue(at)) => return Err(state.give_up(at, keep_alive)),
+            Either4::Second(header) => {
                 let header = header.map_err(lost)?;
                 let event = client.poll_body(header).await.map_err(lost)?;
-                on_event(link, client, &mut state, event).await?
+                on_event(link, client, state, event).await?
             }
-            Either4::Second(command) => {
-                ping.set(ping_after::<N>(keep_alive));
-                on_command(link, client, &mut state, command).await?
-            }
-            Either4::Third(()) => {
-                client.ping().await.map_err(lost)?;
-                ping.set(ping_after::<N>(keep_alive));
+            // A publish may be held back and write nothing, so it restarts the timer itself.
+            Either4::Third(Command::Publish(index)) => {
+                publish_staged::<N, _, _>(
+                    link,
+                    client,
+                    state,
+                    index,
+                    keep_alive,
+                    ping.as_mut(),
+                    &rearm,
+                )
+                .await?;
                 Step::Continue
             }
-            // The next turn moves what has room now.
-            Either4::Fourth(()) => Step::Continue,
+            Either4::Third(command) => {
+                ping.set(rearm());
+                on_command::<N, _>(link, client, state, keep_alive, command).await?
+            }
+            Either4::Fourth(()) => {
+                client.ping().await.map_err(lost)?;
+                ping.set(rearm());
+                Step::Continue
+            }
         };
         if matches!(step, Step::Stop) {
             return Ok(());
@@ -415,16 +530,13 @@ async fn ping_after<N: Network>(keep_alive: Duration) {
 }
 
 /// Ready once the queue of a delivery that may move has room.
-async fn room(parked: &[Parked]) {
-    poll_fn(|cx| {
-        for (at, entry) in parked.iter().enumerate() {
-            if may_move(parked, at) && entry.queue.poll_room(cx).is_ready() {
-                return Poll::Ready(());
-            }
+fn poll_room(parked: &[Parked], cx: &Context<'_>) -> Poll<()> {
+    for (at, entry) in parked.iter().enumerate() {
+        if may_move(parked, at) && entry.queue.poll_room(cx).is_ready() {
+            return Poll::Ready(());
         }
-        Poll::Pending
-    })
-    .await;
+    }
+    Poll::Pending
 }
 
 /// Whether the delivery set aside at `at` may move: none older of its subscription is still
@@ -480,7 +592,7 @@ fn lost<const N: usize>(error: ClientError<'_, N>) -> MqttError {
 async fn on_event<Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
-    state: &mut State,
+    state: &mut State<'_>,
     event: Event<'static, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>,
 ) -> Result<Step, MqttError> {
     match event {
@@ -496,9 +608,9 @@ async fn on_event<Stream: Read + Write>(
             if let Some(at) = state
                 .pending
                 .iter()
-                .position(|(packet, _)| *packet == suback.packet_identifier)
+                .position(|pending| pending.packet == suback.packet_identifier)
             {
-                let (_, request) = state.pending.swap_remove(at);
+                let request = state.pending.swap_remove(at).request;
                 // Before the answer, so the total is logged by the time the subscribe returns.
                 state.end_wait();
                 let answer = if suback.reason_code.is_success() {
@@ -538,7 +650,7 @@ async fn on_event<Stream: Read + Write>(
 async fn deliver<Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
-    state: &mut State,
+    state: &mut State<'_>,
     publish: Publish<'static, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>,
 ) -> Result<(), MqttError> {
     let Publish {
@@ -645,7 +757,7 @@ async fn deliver<Stream: Read + Write>(
 /// deliveries were set aside when the first copy was placed, `fan` the number the copies carry.
 #[inline]
 fn place_owner(
-    state: &mut State,
+    state: &mut State<'_>,
     queue: &Shared<Queue>,
     delivery: MqttMessage,
     fan: Option<u32>,
@@ -666,7 +778,7 @@ fn place_owner(
 }
 
 /// Hands the held deliveries a new subscription's filter matches to that subscription.
-fn release_held(link: &Shared<Link>, state: &mut State, request: &SubscribeRequest) {
+fn release_held(link: &Shared<Link>, state: &mut State<'_>, request: &SubscribeRequest) {
     if state.held.is_empty() {
         return;
     }
@@ -695,7 +807,7 @@ fn release_held(link: &Shared<Link>, state: &mut State, request: &SubscribeReque
 /// Pushes a delivery into its queue. One that does not fit, or would pass an older one set
 /// aside, is set aside too; a `QoS` 0 one is dropped instead while an answer is awaited.
 #[inline]
-fn place(state: &mut State, queue: &Shared<Queue>, message: MqttMessage, fan: Option<Fan>) {
+fn place(state: &mut State<'_>, queue: &Shared<Queue>, message: MqttMessage, fan: Option<Fan>) {
     let behind = state
         .parked
         .iter()
@@ -757,15 +869,16 @@ async fn acknowledge<Stream: Read + Write>(
 }
 
 /// Carries out one command of a handle.
-async fn on_command<Stream: Read + Write>(
+async fn on_command<'net, N: Network + 'net, Stream: Read + Write>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
-    state: &mut State,
+    state: &mut State<'net>,
+    keep_alive: Duration,
     command: Command,
 ) -> Result<Step, MqttError> {
     match command {
         Command::Ack { packet, qos } => acknowledge(client, qos, packet).await?,
-        Command::Publish(index) => publish_staged(link, client, state, index).await?,
+        Command::Publish(_) => unreachable!("the loop sends publishes itself"),
         Command::Subscribe(request) => {
             let filter = MqttString::from_str(&request.wire_filter)
                 .ok()
@@ -786,7 +899,14 @@ async fn on_command<Stream: Read + Write>(
             match client.subscribe(filter, &options).await {
                 Ok(packet) => {
                     release_held(link, state, &request);
-                    state.pending.push((packet, request));
+                    let deadline = (!keep_alive.is_zero()).then(|| {
+                        Box::pin(N::sleep(keep_alive)) as Pin<Box<dyn Future<Output = ()> + 'net>>
+                    });
+                    state.pending.push(Pending {
+                        packet,
+                        request,
+                        deadline,
+                    });
                 }
                 Err(error) => request.done.signal(Err(MqttError::Subscribe {
                     filter: request.wire_filter.clone(),
@@ -799,47 +919,106 @@ async fn on_command<Stream: Read + Write>(
     Ok(Step::Continue)
 }
 
-/// Sends the publish staged in slot `index` and answers it.
-async fn publish_staged<Stream: Read + Write>(
+/// Sends the publish staged in slot `index` and answers it. While the server's receive maximum
+/// holds it back the runner reads, pings and watches the deadlines here.
+async fn publish_staged<N: Network, Stream: Read + Write, Ping: Future<Output = ()>>(
     link: &Shared<Link>,
     client: &mut Session<Stream>,
-    state: &mut State,
+    state: &mut State<'_>,
     index: usize,
+    keep_alive: Duration,
+    mut ping: Pin<&mut Ping>,
+    rearm: &impl Fn() -> Ping,
 ) -> Result<(), MqttError> {
     let slot = &link.slots[index];
     // The staged buffers move out for the send and back after it, so they keep their capacity.
-    let mut staged = slot
+    let staged = slot
         .staged
         .lock(|staged| mem::take(&mut *staged.borrow_mut()));
-    let answer = loop {
+    // Counts from the start of the wait, and anew from every acknowledgement.
+    let mut deadline = pin!(None);
+    let (answer, ended) = loop {
         match send(client, &staged).await {
             // The server's receive maximum is full: the runner reads acknowledgements until it
             // frees a place, then sends.
             Err(Refusal::Quota) => {
+                if !state.publishing && !keep_alive.is_zero() {
+                    deadline.set(Some(N::sleep(keep_alive)));
+                }
                 state.publishing = true;
-                let header = client.poll_header().await.map_err(lost)?;
-                let event = client.poll_body(header).await.map_err(lost)?;
-                on_event(link, client, state, event).await?;
-            }
-            Err(Refusal::Message(error)) => break Err(error),
-            Err(Refusal::Session(error)) => {
-                let headers = mem::take(&mut staged.headers);
-                slot.staged.lock(|slot| {
-                    let mut slot = slot.borrow_mut();
-                    *slot = mem::take(&mut staged);
-                    slot.headers = headers;
+                let overdue = poll_fn(|cx| {
+                    if let Poll::Ready(at) = state.poll_overdue(cx) {
+                        return Poll::Ready(Some(at));
+                    }
+                    deadline
+                        .as_mut()
+                        .as_pin_mut()
+                        .map_or(Poll::Pending, |deadline| deadline.poll(cx).map(|()| None))
                 });
-                slot.done.signal(Err(error.clone()));
-                return Err(error);
+                let failed = match select3(overdue, ping.as_mut(), client.poll_header()).await {
+                    Either3::First(Some(at)) => Err(state.give_up(at, keep_alive)),
+                    Either3::First(None) => Err(MqttError::NoAnswer {
+                        awaited: "acknowledgement of an earlier publish".to_string(),
+                        waited: keep_alive,
+                    }),
+                    Either3::Second(()) => {
+                        ping.set(rearm());
+                        client.ping().await.map_err(lost)
+                    }
+                    Either3::Third(header) => match header.map_err(lost) {
+                        Ok(header) => match client.poll_body(header).await.map_err(lost) {
+                            Ok(event) => {
+                                if frees_a_place(&event) && !keep_alive.is_zero() {
+                                    deadline.set(Some(N::sleep(keep_alive)));
+                                }
+                                on_event(link, client, state, event).await.map(drop)
+                            }
+                            Err(error) => Err(error),
+                        },
+                        Err(error) => Err(error),
+                    },
+                };
+                // Nothing of this publish was written.
+                if let Err(error) = failed {
+                    let refused = MqttError::NotSent {
+                        topic: staged.topic.clone(),
+                        reason: error.to_string(),
+                    };
+                    break (Err(refused), Err(error));
+                }
             }
-            Ok(()) => break Ok(()),
+            Err(Refusal::Message(error)) => break (Err(error), Ok(())),
+            Err(Refusal::Write(failure)) => {
+                let unknown = MqttError::Connection(format!(
+                    "the publish to {:?} was being written, so whether the server has it is \
+                     unknown: {failure}",
+                    staged.topic
+                ));
+                break (Err(unknown), Err(MqttError::Connection(failure)));
+            }
+            Err(Refusal::Session(error)) => break (Err(error.clone()), Err(error)),
+            Ok(()) => {
+                ping.set(rearm());
+                break (Ok(()), Ok(()));
+            }
         }
     };
     state.publishing = false;
     state.end_wait();
     slot.staged.lock(|slot| *slot.borrow_mut() = staged);
     slot.done.signal(answer);
-    Ok(())
+    ended
+}
+
+/// Whether a packet acknowledges a publish of this client.
+const fn frees_a_place(event: &Event<'_, SUBSCRIPTION_IDENTIFIERS, USER_PROPERTIES>) -> bool {
+    matches!(
+        event,
+        Event::PublishAcknowledged(_)
+            | Event::PublishReceived(_)
+            | Event::PublishComplete(_)
+            | Event::PublishRejected(_)
+    )
 }
 
 /// Why a send did not go out.
@@ -848,7 +1027,9 @@ enum Refusal {
     Quota,
     /// This message cannot be sent; the session goes on.
     Message(MqttError),
-    /// The connection failed.
+    /// The connection failed while the message was being written.
+    Write(String),
+    /// The session failed.
     Session(MqttError),
 }
 
@@ -926,6 +1107,7 @@ async fn send<Stream: Read + Write>(
             error @ (ClientError::ServerMaximumPacketSizeExceeded
             | ClientError::PacketMaximumLengthExceeded),
         ) => Err(refused(format!("{error:?}"))),
+        Err(error @ ClientError::Network(_)) => Err(Refusal::Write(format!("{error:?}"))),
         Err(error) => Err(Refusal::Session(lost(error))),
     }
 }
@@ -983,7 +1165,7 @@ mod tests {
 
     use super::*;
 
-    fn state() -> State {
+    fn state() -> State<'static> {
         State {
             pending: Vec::new(),
             parked: Vec::new(),

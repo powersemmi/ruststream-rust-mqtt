@@ -145,8 +145,21 @@ pub(crate) fn keep_alive_server(
     (address, heard)
 }
 
+/// A server that runs `script` on the first connection. Returns its address.
+pub(crate) fn scripted(
+    script: impl FnOnce(&mut Socket) -> io::Result<()> + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address").to_string();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        script(&mut stream)
+    });
+    address
+}
+
 /// One packet: its type byte and its body.
-fn read_packet(stream: &mut Socket) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) fn read_packet(stream: &mut Socket) -> io::Result<(u8, Vec<u8>)> {
     let mut kind = [0];
     stream.read_exact(&mut kind)?;
     let (mut len, mut shift, mut byte) = (0usize, 0, [0x80u8]);
@@ -160,8 +173,17 @@ fn read_packet(stream: &mut Socket) -> io::Result<(u8, Vec<u8>)> {
     Ok((kind[0], body))
 }
 
+/// A CONNACK that names `keep_alive` seconds and a receive maximum of `receive`.
+pub(crate) fn connack(keep_alive: u16, receive: u16) -> [u8; 11] {
+    let [ka_high, ka_low] = keep_alive.to_be_bytes();
+    let [rm_high, rm_low] = receive.to_be_bytes();
+    [
+        0x20, 9, 0, 0, 6, 0x13, ka_high, ka_low, 0x21, rm_high, rm_low,
+    ]
+}
+
 /// A `QoS` 0 PUBLISH naming subscription identifier 1. The packet stays under 128 bytes.
-fn delivery(topic: &str, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn delivery(topic: &str, payload: &[u8]) -> Vec<u8> {
     let short = |len: usize| u8::try_from(len).expect("a short packet");
     let mut packet = vec![
         0x30,

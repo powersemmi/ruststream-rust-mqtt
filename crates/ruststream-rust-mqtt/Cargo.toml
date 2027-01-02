@@ -90,6 +90,11 @@ path = "tests/examples.rs"
 name = "drops"
 path = "tests/drops.rs"
 
+# A binary of its own, for the same reason.
+[[test]]
+name = "session_end"
+path = "tests/session_end.rs"
+
 # --- examples ---
 
 [[example]]

@@ -24,6 +24,15 @@ The broker moves through three types.
 `connect` consumes the broker and returns a [`ConnectedMqttBroker`](api:ruststream_rust_mqtt::ConnectedMqttBroker), and `shutdown` consumes that and returns a [`ClosedMqttBroker`](api:ruststream_rust_mqtt::ClosedMqttBroker).
 A publisher the service kept across the shutdown answers [`MqttError::NotConnected`](api:ruststream_rust_mqtt::MqttError::NotConnected).
 
+## When the session ends on its own
+
+A lost connection ends every subscription's stream, and the app's run returns once all of them ended.
+[`Control::stream_ended`](api:ruststream::runtime::Control::stream_ended) then reads `true`, which is how device code tells this from a run that was asked to stop before it connects again.
+
+On a build with a heap the wait for an answer of the server, a `SUBACK` or an acknowledgement that frees a place for a publish, is limited to the keep-alive interval, and past it the session ends with [`MqttError::NoAnswer`](api:ruststream_rust_mqtt::MqttError::NoAnswer).
+A server drops such an answer when its queue for the client is full, which mosquitto bounds with `max_queued_messages`.
+Without a keep-alive the wait has no limit, and a start may wait for ever.
+
 ## The two variants
 
 The crate has two variants, chosen by its `alloc` feature, and each fits one kind of build.
