@@ -8,6 +8,7 @@
 
 use core::cell::RefCell;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -154,6 +155,9 @@ pub(crate) enum Command<const PACKET: usize> {
     Ack { packet: u16, qos: Qos, session: u32 },
     /// Ends the session: a DISCONNECT, then every handle is told the broker is closed.
     Shutdown,
+    /// A handle started to wait for a packet identifier: the runner may have stopped reading,
+    /// and the answer that frees one has to be read.
+    IdentifierWanted,
 }
 
 /// How a connected broker reaches its subscriptions.
@@ -223,6 +227,9 @@ struct Window {
     limit: usize,
     /// The handles that found every identifier taken and still wait for one.
     waiting: usize,
+    /// A [`Command::IdentifierWanted`] went to the runner and it has not since found that nobody
+    /// waits.
+    told: bool,
     waiters: MultiWakerRegistration<4>,
 }
 
@@ -234,6 +241,7 @@ impl Window {
             used: FixedVec::new(),
             limit: IN_FLIGHT,
             waiting: 0,
+            told: false,
             waiters: MultiWakerRegistration::new(),
         }
     }
@@ -267,6 +275,7 @@ impl Window {
     fn reset(&mut self, open: bool, limit: usize) {
         self.open = open;
         self.used.clear();
+        self.told = false;
         self.limit = limit.clamp(1, IN_FLIGHT);
         self.waiters.wake();
     }
@@ -783,9 +792,9 @@ pub(crate) struct Link<const MESSAGES: usize, const PACKET: usize, const SUBSCRI
     pub(crate) subscribed: [Signal<Lock, Subscribed>; SUBSCRIPTIONS],
     pub(crate) table: Mutex<Lock, RefCell<Table<MESSAGES, PACKET, SUBSCRIPTIONS>>>,
     window: Mutex<Lock, RefCell<Window>>,
-    /// Raised by a handle that starts to wait for a packet identifier: the runner may have
-    /// stopped reading, and the answer that frees one has to be read.
-    pub(crate) identifier_wanted: Signal<Lock, ()>,
+    /// A waiter found the channel full, so its word never reached the runner. Written under the
+    /// window's lock, and read without it after each command.
+    untold: AtomicBool,
     #[cfg(feature = "testing")]
     pub(crate) harness: Harness,
 }
@@ -815,7 +824,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             subscribed: [const { Signal::new() }; SUBSCRIPTIONS],
             table: Mutex::new(RefCell::new(Table::new())),
             window: Mutex::new(RefCell::new(Window::new())),
-            identifier_wanted: Signal::new(),
+            untold: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             harness: Harness::new(),
         }
@@ -871,11 +880,26 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             let taken = self.window.lock(|window| window.borrow_mut().poll_take(cx));
             if taken.is_pending() {
                 waiting.count();
-                self.identifier_wanted.signal(());
+                self.tell_of_the_wait();
             }
             taken
         })
         .await
+    }
+
+    /// Tells the runner that a handle waits, unless it knows already. A full channel takes
+    /// nothing: the runner has commands to take, and it looks for itself after each.
+    fn tell_of_the_wait(&self) {
+        // One lock over the check and the send: the runner cannot forget in between.
+        self.window.lock(|window| {
+            let mut window = window.borrow_mut();
+            if !window.told {
+                window.told = self.commands.try_send(Command::IdentifierWanted).is_ok();
+                if !window.told {
+                    self.untold.store(true, Ordering::Relaxed);
+                }
+            }
+        });
     }
 
     /// The error a handle reports for a session that ended under its wait for an identifier.
@@ -895,11 +919,22 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         }
     }
 
-    /// Whether a handle waits for a packet identifier and none is free.
+    /// Whether a waiter found the channel full since the runner last found nobody waiting.
+    pub(crate) fn a_word_was_lost(&self) -> bool {
+        self.untold.load(Ordering::Relaxed)
+    }
+
+    /// Whether a handle waits for a packet identifier and none is free, as the runner asks it:
+    /// a `false` is also the runner forgetting what it was told, so a waiter tells it again.
     pub(crate) fn identifier_is_wanted(&self) -> bool {
         self.window.lock(|window| {
-            let window = window.borrow();
-            window.waiting > 0 && window.used.len() >= window.limit
+            let mut window = window.borrow_mut();
+            let wanted = window.waiting > 0 && window.used.len() >= window.limit;
+            window.told &= wanted;
+            if !wanted {
+                self.untold.store(false, Ordering::Relaxed);
+            }
+            wanted
         })
     }
 
@@ -1145,7 +1180,109 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> fmt
 
 #[cfg(test)]
 mod tests {
+    use core::future::Future;
+    use core::pin::{Pin, pin};
+    use core::task::Waker;
+
     use super::*;
+
+    type Small = Link<3, 128, 1>;
+
+    /// A session whose server allows one publish in flight.
+    fn open() -> Small {
+        let link = Small::new();
+        link.begin_session(Mode::Wire, 1, 128);
+        link
+    }
+
+    fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Takes the one identifier, which every later wait finds taken.
+    fn take(link: &Small) -> u16 {
+        match poll(pin!(link.take_packet())) {
+            Poll::Ready(Some(packet)) => packet,
+            _ => panic!("an identifier is free"),
+        }
+    }
+
+    /// The words the waiters left in the channel, which it is emptied of.
+    fn words(link: &Small) -> usize {
+        core::iter::from_fn(|| link.commands.try_receive().ok())
+            .filter(|command| matches!(command, Command::IdentifierWanted))
+            .count()
+    }
+
+    #[test]
+    fn a_waiter_tells_the_runner_once_however_often_it_is_polled() {
+        let link = open();
+        take(&link);
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+        // The runner reads the word, looks, and keeps the wait in mind.
+        assert!(link.identifier_is_wanted());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 0);
+    }
+
+    #[test]
+    fn two_waiters_are_one_word_and_the_one_left_is_still_wanted() {
+        let link = open();
+        take(&link);
+        let mut left = pin!(link.take_packet());
+        {
+            let mut given_up = pin!(link.take_packet());
+            assert!(poll(given_up.as_mut()).is_pending());
+            assert!(poll(left.as_mut()).is_pending());
+        }
+        assert_eq!(words(&link), 1);
+        assert!(link.identifier_is_wanted());
+    }
+
+    #[test]
+    fn a_wait_begun_again_after_the_runner_looked_is_told_again() {
+        let link = open();
+        take(&link);
+        {
+            let mut wait = pin!(link.take_packet());
+            assert!(poll(wait.as_mut()).is_pending());
+        }
+        assert_eq!(words(&link), 1);
+        assert!(!link.identifier_is_wanted(), "the wait was given up");
+        assert!(poll(pin!(link.take_packet())).is_pending());
+        assert_eq!(words(&link), 1);
+    }
+
+    #[test]
+    fn an_identifier_taken_past_a_waiter_is_told_again() {
+        let link = open();
+        let first = take(&link);
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+        link.release_packet(first);
+        assert!(!link.identifier_is_wanted(), "an identifier is free");
+        take(&link);
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+    }
+
+    #[test]
+    fn a_full_channel_takes_no_word_and_the_wait_is_wanted_all_the_same() {
+        let link = open();
+        take(&link);
+        while link.commands.try_send(Command::Shutdown).is_ok() {}
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert!(link.identifier_is_wanted());
+        assert_eq!(words(&link), 0);
+        // With room again the next poll tells it.
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+    }
 
     #[test]
     fn the_server_gets_the_larger_half_of_the_buffers_beside_the_readers() {

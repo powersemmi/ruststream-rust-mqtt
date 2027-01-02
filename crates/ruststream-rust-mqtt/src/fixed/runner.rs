@@ -14,7 +14,7 @@ use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 
-use embassy_futures::select::{Either, Either4, select, select4};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
 use embedded_io_async::{Read, Write};
 use heapless::Vec as FixedVec;
@@ -401,8 +401,6 @@ enum Woken<const MESSAGES: usize, const PACKET: usize> {
     Buffer(InboundLease<MESSAGES, PACKET>),
     Command(Command<PACKET>),
     Ping,
-    /// A handle started to wait for a packet identifier.
-    IdentifierWanted,
     /// The oldest SUBSCRIBE has waited for its SUBACK past the keep-alive.
     SubackOverdue,
     /// A publish has waited for an identifier past the keep-alive with no acknowledgement.
@@ -445,7 +443,7 @@ async fn serve<
             N::sleep(keep_alive)
         });
         // A waiter that is given an identifier, or gives up, is not heard of again, so the wait
-        // is looked at anew; one that still waits says so when it is polled.
+        // is looked at anew; one that still waits after that says so when it is polled.
         state.wanted = state.wanted && link.identifier_is_wanted();
         let waiting = state.wanted.then(|| state.published.acknowledgements());
         identifier_armed.arm(waiting.filter(|_| limited), identifier.as_mut(), || {
@@ -454,19 +452,13 @@ async fn serve<
         // The limits come first: a socket that always has a packet must not outlast them.
         let overdue = select(elapsed(suback.as_mut()), elapsed(identifier.as_mut()));
         let woken = if state.waits_for_a_buffer() {
-            let work = select4(
-                link.inbound.take(),
-                link.commands.receive(),
-                ping.as_mut(),
-                link.identifier_wanted.wait(),
-            );
+            let work = select3(link.inbound.take(), link.commands.receive(), ping.as_mut());
             match select(overdue, work).await {
                 Either::First(Either::First(())) => Woken::SubackOverdue,
                 Either::First(Either::Second(())) => Woken::IdentifierOverdue,
-                Either::Second(Either4::First(buffer)) => Woken::Buffer(buffer),
-                Either::Second(Either4::Second(command)) => Woken::Command(command),
-                Either::Second(Either4::Third(())) => Woken::Ping,
-                Either::Second(Either4::Fourth(())) => Woken::IdentifierWanted,
+                Either::Second(Either3::First(buffer)) => Woken::Buffer(buffer),
+                Either::Second(Either3::Second(command)) => Woken::Command(command),
+                Either::Second(Either3::Third(())) => Woken::Ping,
             }
         } else {
             let others_first = packets == PACKETS_IN_A_ROW;
@@ -480,19 +472,13 @@ async fn serve<
                 }
                 reader.fill(link, stream).await
             };
-            let work = select4(
-                read,
-                link.commands.receive(),
-                ping.as_mut(),
-                link.identifier_wanted.wait(),
-            );
+            let work = select3(read, link.commands.receive(), ping.as_mut());
             match select(overdue, work).await {
                 Either::First(Either::First(())) => Woken::SubackOverdue,
                 Either::First(Either::Second(())) => Woken::IdentifierOverdue,
-                Either::Second(Either4::First(framed)) => Woken::Packet(framed),
-                Either::Second(Either4::Second(command)) => Woken::Command(command),
-                Either::Second(Either4::Third(())) => Woken::Ping,
-                Either::Second(Either4::Fourth(())) => Woken::IdentifierWanted,
+                Either::Second(Either3::First(framed)) => Woken::Packet(framed),
+                Either::Second(Either3::Second(command)) => Woken::Command(command),
+                Either::Second(Either3::Third(())) => Woken::Ping,
             }
         };
         let step = match woken {
@@ -504,11 +490,17 @@ async fn serve<
                 give_buffer(link, reader, state, Some(buffer));
                 Step::Continue
             }
-            Woken::IdentifierWanted => {
+            // Nothing is written for it, so the ping is not put off.
+            Woken::Command(Command::IdentifierWanted) => {
                 state.wanted = link.identifier_is_wanted();
                 Step::Continue
             }
             Woken::Command(command) => {
+                // A waiter that found the channel full said nothing, and the commands that
+                // filled it are the reason to look.
+                if !state.wanted && link.a_word_was_lost() {
+                    state.wanted = link.identifier_is_wanted();
+                }
                 ping.set(ping_after::<N>(keep_alive));
                 on_command(link, stream, state, command).await?
             }
@@ -1000,6 +992,8 @@ async fn on_command<
             }
         }
         Command::Shutdown => return Ok(Step::Stop),
+        // The serving loop takes it before this.
+        Command::IdentifierWanted => {}
     }
     Ok(Step::Continue)
 }
@@ -1059,4 +1053,170 @@ async fn send<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::future::Future;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Waker};
+    use std::boxed::Box;
+
+    use embedded_io_async::{ErrorKind, ErrorType};
+
+    use super::*;
+    use crate::fixed::state::{Mode, MqttState};
+
+    type Small = Link<3, 128, 1>;
+
+    /// How many writes the stream takes before it fails, which ends a session that arms no limit.
+    const WRITES: usize = 8;
+
+    /// A server that says nothing and takes [`WRITES`] packets.
+    #[derive(Default)]
+    struct Mute {
+        written: usize,
+    }
+
+    impl ErrorType for Mute {
+        type Error = ErrorKind;
+    }
+
+    impl Read for Mute {
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, ErrorKind> {
+            core::future::pending().await
+        }
+    }
+
+    impl Write for Mute {
+        async fn write(&mut self, bytes: &[u8]) -> Result<usize, ErrorKind> {
+            self.written += 1;
+            if self.written > WRITES {
+                return Err(ErrorKind::BrokenPipe);
+            }
+            Ok(bytes.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+    }
+
+    /// A clock on which every wait is over at once.
+    struct Instant;
+
+    impl Network for Instant {
+        type Stream<'net> = Mute;
+        type Error = ErrorKind;
+
+        async fn connect(&mut self, _: &str, _: u16) -> Result<Mute, ErrorKind> {
+            Ok(Mute::default())
+        }
+
+        async fn sleep(_: Duration) {}
+    }
+
+    /// A clock that never ends a wait, and counts the waits begun.
+    struct Still;
+
+    static BEGUN: AtomicUsize = AtomicUsize::new(0);
+
+    impl Network for Still {
+        type Stream<'net> = Mute;
+        type Error = ErrorKind;
+
+        async fn connect(&mut self, _: &str, _: u16) -> Result<Mute, ErrorKind> {
+            Ok(Mute::default())
+        }
+
+        async fn sleep(_: Duration) {
+            BEGUN.fetch_add(1, Ordering::Relaxed);
+            core::future::pending().await
+        }
+    }
+
+    type Wait = core::pin::Pin<Box<dyn Future<Output = Option<u16>>>>;
+
+    /// A session with its one identifier taken.
+    fn full_window() -> &'static Small {
+        let link: &'static Small = Box::leak(Box::new(MqttState::<3, 128, 1>::new())).split();
+        link.begin_session(Mode::Wire, 1, 128);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(pin!(link.take_packet()).poll(&mut context).is_ready());
+        link
+    }
+
+    /// A handle that waits for the identifier, polled once.
+    fn waiting(link: &'static Small) -> Wait {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut wait: Wait = Box::pin(link.take_packet());
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        wait
+    }
+
+    #[test]
+    fn a_waiter_that_found_the_channel_full_is_still_given_a_limit() {
+        let link = full_window();
+        // Acknowledgements of a session that is gone: the runner takes them and writes nothing.
+        while link
+            .commands
+            .try_send(Command::Ack {
+                packet: 1,
+                qos: Qos::AtLeastOnce,
+                session: 0,
+            })
+            .is_ok()
+        {}
+        let _wait = waiting(link);
+        let mut reader = Reader::new();
+        let mut state = State::new();
+        let mut stream = Mute::default();
+        let mut session = pin!(serve::<Instant, _, 3, 128, 1>(
+            link,
+            &mut stream,
+            &mut reader,
+            &mut state,
+            Duration::from_secs(1),
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        let ended = (0..1000).find_map(|_| match session.as_mut().poll(&mut context) {
+            core::task::Poll::Ready(ended) => Some(ended),
+            core::task::Poll::Pending => None,
+        });
+        assert!(
+            matches!(
+                ended,
+                Some(Err(MqttError::NoAnswer {
+                    awaited: Awaited::Acknowledgement,
+                    ..
+                }))
+            ),
+            "{ended:?}"
+        );
+    }
+
+    #[test]
+    fn the_word_of_a_waiter_does_not_put_off_the_ping() {
+        let link = full_window();
+        let mut reader = Reader::new();
+        let mut state = State::new();
+        let mut stream = Mute::default();
+        let mut session = pin!(serve::<Still, _, 3, 128, 1>(
+            link,
+            &mut stream,
+            &mut reader,
+            &mut state,
+            Duration::from_secs(1),
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        // The first turn begins the wait of the ping.
+        assert!(session.as_mut().poll(&mut context).is_pending());
+        assert_eq!(BEGUN.load(Ordering::Relaxed), 1);
+        let _wait = waiting(link);
+        assert!(session.as_mut().poll(&mut context).is_pending());
+        // The limit of the wait is the second: a ping put off would be a third.
+        assert_eq!(BEGUN.load(Ordering::Relaxed), 2);
+    }
 }
