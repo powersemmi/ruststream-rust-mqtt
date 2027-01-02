@@ -132,6 +132,8 @@ mod endpoint;
 mod fixed;
 #[cfg(feature = "alloc")]
 mod heap;
+#[cfg(test)]
+mod model;
 mod network;
 mod options;
 pub mod prelude;

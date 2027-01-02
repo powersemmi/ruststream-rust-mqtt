@@ -1,0 +1,409 @@
+//! The runner of the device variant in the [model](crate::model) of a session: one pool of
+//! receive buffers for the reader, the queues, the handlers and the held deliveries.
+//!
+//! With `keep_reading` off it is `runner.rs` as it is today: the reader takes a buffer whenever one
+//! is free and reads only while it holds one, and a copy for a second subscription comes before
+//! the next read.
+
+use std::vec::Vec;
+
+extern crate std;
+
+use crate::model::{Config, Msg, Rule, Runner, State, Step, breaks, holds};
+
+struct Device;
+
+/// The buffers in the queues, the handlers, the held deliveries and a packet being copied.
+fn used(state: &State) -> usize {
+    state.queues.iter().map(Vec::len).sum::<usize>()
+        + state.handlers.iter().map(|h| h.held.len()).sum::<usize>()
+        + state.held.len()
+        + usize::from(state.copying.is_some())
+}
+
+/// Whether one more delivery may take a buffer. Under the rule the last one is the reader's.
+fn room(config: &Config, state: &State, msg: Msg) -> bool {
+    let limit = usize::from(config.buffers) - usize::from(config.rule.keep_reading);
+    let q0 = state.queues.iter().flatten().filter(|m| !m.q1).count()
+        + state
+            .handlers
+            .iter()
+            .flat_map(|h| &h.held)
+            .filter(|(q1, _)| !q1)
+            .count();
+    used(state) < limit
+        && (msg.q1
+            || config
+                .rule
+                .buffer_q0
+                .is_none_or(|most| q0 < usize::from(most)))
+}
+
+/// Routes a delivery that has its buffer.
+fn place(state: &mut State, msg: Msg) {
+    // A persistent session's server sends before the subscription is in the table.
+    if !state.joined(msg.sub) {
+        if msg.q1 {
+            state.held.push(msg);
+        }
+    } else if msg.fan && state.joined(1) {
+        state.copying = Some(msg);
+    } else {
+        state.queues[usize::from(msg.sub)].push(Msg { fan: false, ..msg });
+    }
+}
+
+impl Runner for Device {
+    const HEAP: bool = false;
+
+    fn may_read(config: &Config, state: &State) -> bool {
+        state.copying.is_none()
+            && if config.rule.keep_reading {
+                state.rx.is_none()
+            } else {
+                state.has
+            }
+    }
+
+    fn read(config: &Config, state: &mut State, msg: Msg) {
+        if config.rule.keep_reading {
+            state.rx = Some(msg);
+        } else {
+            state.has = false;
+            place(state, msg);
+        }
+    }
+
+    fn settle(config: &Config, state: &mut State) {
+        if config.rule.keep_reading {
+            if let Some(msg) = state.rx
+                && state.copying.is_none()
+                && (room(config, state, msg) || (!msg.q1 && !state.joined(msg.sub)))
+            {
+                state.rx = None;
+                place(state, msg);
+            }
+        } else if !state.has && state.copying.is_none() && used(state) < usize::from(config.buffers)
+        {
+            state.has = true;
+        }
+    }
+
+    fn steps(
+        config: &Config,
+        state: &State,
+        out: &mut Vec<(Step, State)>,
+    ) -> Result<(), &'static str> {
+        let awaited = config.rule.keep_reading && state.awaited::<Self>(config) != 0;
+        // The one publish that wants a buffer: the copy, or what the reader read.
+        let wants = state.copying.or(state.rx);
+        let free = state.copying.is_some()
+            && if config.rule.keep_reading {
+                wants.is_some_and(|msg| room(config, state, msg))
+            } else {
+                used(state) < usize::from(config.buffers)
+            };
+        if free && let Some(msg) = state.copying {
+            let mut next = state.clone();
+            next.copying = None;
+            let copy = next.copy_for_second(msg);
+            next.queues[1].push(copy);
+            next.queues[0].push(Msg { fan: false, ..msg });
+            out.push((Step::Copy, next));
+        }
+        let Some(msg) = wants else { return Ok(()) };
+        if !awaited || room(config, state, msg) {
+            return Ok(());
+        }
+        if !msg.q1 && config.rule.drop_q0 {
+            let mut next = state.clone();
+            if state.copying.is_some() {
+                next.copying = None;
+                next.queues[0].push(Msg { fan: false, ..msg });
+            } else {
+                next.rx = None;
+            }
+            out.push((Step::Drop(msg), next));
+        } else if msg.q1 && config.rule.evict_q0 {
+            // The oldest `QoS` 0 delivery of any queue gives its buffer up.
+            for (sub, queue) in state.queues.iter().enumerate() {
+                if let Some(at) = queue.iter().position(|m| !m.q1) {
+                    let mut next = state.clone();
+                    let gone = next.queues[sub].remove(at);
+                    out.push((Step::Drop(gone), next));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The rule as the design states it, with an eviction and the `QoS` 0 limit that closes the
+/// corner: one buffer below the receive maximum, and one `QoS` 0 delivery in handlers at once.
+const CLOSED: Rule = Rule {
+    keep_reading: true,
+    drop_q0: true,
+    evict_q0: true,
+    park_behind: false,
+    handler_q0: Some(1),
+    buffer_q0: None,
+    reserve_id: false,
+    release_at_join: false,
+};
+
+/// `rule` over `buffers` with the receive maximum `rmax`.
+const fn device(rule: Rule, buffers: u8, rmax: u8) -> Config {
+    Config {
+        buffers,
+        rmax,
+        rule,
+        ..Config::TODAY
+    }
+}
+
+// Today's code. The crate stalls in both of these orders against a real server.
+
+#[test]
+fn today_a_start_stalls_on_a_full_queue() {
+    breaks::<Device>(
+        &Config {
+            subs: 2,
+            publishes: 0,
+            ..Config::TODAY
+        },
+        "SUBACK",
+    );
+}
+
+#[test]
+fn today_a_publishing_handler_stalls_a_running_service() {
+    breaks::<Device>(&Config::TODAY, "PUBACK");
+}
+
+#[test]
+fn today_held_deliveries_are_overtaken_on_a_resumed_session() {
+    // The closed rule with the held deliveries left to the SUBACK, as they are today.
+    let config = Config {
+        resumed: true,
+        publishes: 0,
+        ..device(CLOSED, 3, 1)
+    };
+    breaks::<Device>(&config, "overtook");
+    holds::<Device>(&Config {
+        rule: Rule {
+            release_at_join: true,
+            ..CLOSED
+        },
+        ..config
+    });
+}
+
+// The design as stated: keep reading, drop QoS 0, receive maximum one below the buffers.
+
+const STATED: Rule = Rule {
+    evict_q0: false,
+    handler_q0: None,
+    ..CLOSED
+};
+
+#[test]
+fn the_stated_rule_stops_at_a_start_without_eviction() {
+    // QoS 0 deliveries queued before anything was awaited hold the buffers QoS 1 needs.
+    let config = Config {
+        subs: 2,
+        publishes: 0,
+        ..device(STATED, 3, 2)
+    };
+    breaks::<Device>(&config, "SUBACK");
+    holds::<Device>(&Config {
+        rule: Rule {
+            evict_q0: true,
+            ..STATED
+        },
+        ..config
+    });
+}
+
+#[test]
+fn a_receive_maximum_one_lower_serves_one_worker_and_not_two() {
+    let rule = Rule {
+        evict_q0: true,
+        ..STATED
+    };
+    holds::<Device>(&device(rule, 3, 1));
+    holds::<Device>(&device(rule, 4, 2));
+    breaks::<Device>(
+        &Config {
+            workers: 2,
+            ..device(rule, 4, 2)
+        },
+        "PUBACK",
+    );
+    // A batch holds as many as a pool of that size.
+    breaks::<Device>(
+        &Config {
+            batch: 2,
+            ..device(rule, 4, 2)
+        },
+        "PUBACK",
+    );
+    // `buffers - 1 - workers * batch` is enough, but the runner sends the receive maximum in the
+    // CONNECT, before it knows a worker.
+    holds::<Device>(&Config {
+        workers: 2,
+        ..device(rule, 4, 1)
+    });
+}
+
+#[test]
+fn an_identifier_reserved_for_a_delivery_covers_one_publish_only() {
+    let rule = Rule {
+        evict_q0: true,
+        reserve_id: true,
+        ..STATED
+    };
+    let config = device(rule, 4, 3);
+    holds::<Device>(&config);
+    breaks::<Device>(
+        &Config {
+            publishes: 2,
+            ..config
+        },
+        "PUBACK",
+    );
+}
+
+// The closed rule holds, and each part of it is needed.
+
+#[test]
+fn two_buffers_cannot_hold_the_rule() {
+    breaks::<Device>(&device(CLOSED, 2, 1), "PUBACK");
+}
+
+#[test]
+fn the_closed_rule_holds() {
+    for (subs, workers, batch) in [(1, 1, 1), (1, 3, 1), (1, 2, 2), (2, 2, 1)] {
+        for embassy in [true, false] {
+            holds::<Device>(&Config {
+                subs,
+                workers,
+                batch,
+                embassy,
+                publishes: 2,
+                ..device(CLOSED, 3, 1)
+            });
+        }
+    }
+    holds::<Device>(&Config {
+        workers: 2,
+        pids: 2,
+        ..device(CLOSED, 4, 2)
+    });
+}
+
+#[test]
+fn each_part_of_the_closed_rule_is_needed() {
+    let config = Config {
+        workers: 2,
+        ..device(CLOSED, 4, 2)
+    };
+    let without = |rule| Config { rule, ..config };
+    breaks::<Device>(
+        &without(Rule {
+            keep_reading: false,
+            ..CLOSED
+        }),
+        "PUBACK",
+    );
+    breaks::<Device>(
+        &without(Rule {
+            drop_q0: false,
+            ..CLOSED
+        }),
+        "PUBACK",
+    );
+    breaks::<Device>(
+        &without(Rule {
+            evict_q0: false,
+            ..CLOSED
+        }),
+        "PUBACK",
+    );
+    breaks::<Device>(
+        &without(Rule {
+            handler_q0: None,
+            ..CLOSED
+        }),
+        "PUBACK",
+    );
+    // The receive maximum of today, one below the buffers, leaves no buffer for a held `QoS` 0.
+    breaks::<Device>(&Config { rmax: 3, ..config }, "PUBACK");
+}
+
+#[test]
+fn a_limit_on_every_buffer_of_qos_0_needs_no_eviction() {
+    let rule = Rule {
+        evict_q0: false,
+        handler_q0: None,
+        buffer_q0: Some(1),
+        ..CLOSED
+    };
+    holds::<Device>(&Config {
+        subs: 2,
+        workers: 2,
+        ..device(rule, 4, 2)
+    });
+}
+
+/// A delivery two subscriptions take needs two buffers while the server counts it once.
+#[test]
+fn no_receive_maximum_covers_a_delivery_for_two_subscriptions() {
+    let config = Config {
+        subs: 2,
+        fan: true,
+        ..device(CLOSED, 3, 1)
+    };
+    breaks::<Device>(&config, "PUBACK");
+}
+
+/// `cargo test --release --manifest-path checks/noalloc/Cargo.toml --lib -- --ignored model`
+#[test]
+#[ignore = "minutes: the wider walk"]
+fn the_closed_rule_holds_over_the_wider_ranges() {
+    // Two buffers cannot hold the rule: the reader, one `QoS` 0 and one `QoS` 1 are three.
+    for buffers in 3..=5 {
+        let rmax = buffers - 2;
+        for pids in 1..=3 {
+            for (subs, workers, batch) in [(1, 1, 1), (1, 3, 1), (2, 1, 1), (2, 2, 1), (3, 1, 1)] {
+                for (embassy, resumed, batch) in
+                    [(true, false, batch), (false, false, 2), (true, true, batch)]
+                {
+                    // Past four buffers these outgrow the walk.
+                    if buffers > 4 && (resumed || subs > 2) {
+                        continue;
+                    }
+                    let rule = Rule {
+                        release_at_join: resumed,
+                        ..CLOSED
+                    };
+                    let config = Config {
+                        subs,
+                        workers,
+                        batch,
+                        pids,
+                        embassy,
+                        resumed,
+                        publishes: 2,
+                        ..device(rule, buffers, rmax)
+                    };
+                    let walk = holds::<Device>(&config);
+                    std::println!(
+                        "buffers={buffers} pids={pids} subs={subs} workers={workers} \
+                         batch={batch} embassy={embassy} resumed={resumed}: {} states",
+                        walk.states
+                    );
+                }
+            }
+        }
+    }
+}

@@ -8,6 +8,8 @@ mod config;
 mod error;
 mod lease;
 mod message;
+#[cfg(test)]
+mod model;
 mod publisher;
 mod runner;
 mod source;
