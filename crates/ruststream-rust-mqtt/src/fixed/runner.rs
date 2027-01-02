@@ -13,7 +13,7 @@ use core::time::Duration;
 
 use embassy_futures::select::{Either3, select3};
 use embedded_io_async::{Read, Write};
-use heapless::{Deque, Vec as FixedVec};
+use heapless::Vec as FixedVec;
 use ruststream::diagnostics::warn;
 use ruststream::{HEADER_BYTES, HEADER_ENTRIES};
 use zzq_proto::packet::decode_body;
@@ -28,7 +28,6 @@ use crate::fixed::state::{
 use crate::fixed::wire::{self, Unreadable};
 use crate::network::Network;
 use crate::qos::Qos;
-use crate::topic::matches;
 
 /// The task that owns an [`MqttBroker`](crate::MqttBroker)'s connection.
 ///
@@ -312,11 +311,6 @@ struct State<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: us
     subscribing: FixedVec<(u16, Held), IN_FLIGHT>,
     /// The `QoS` 2 deliveries the server has not released yet.
     exactly_once: FixedVec<(u16, Stage), MESSAGES>,
-    /// `QoS` 1 and 2 deliveries no subscription takes yet: a persistent session's server sends
-    /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
-    /// wait, unacknowledged, for the subscription that takes them; the session's receive maximum
-    /// bounds how many there are.
-    held: Deque<InboundLease<MESSAGES, PACKET>, MESSAGES>,
     copying: Option<Copying<MESSAGES, PACKET, SUBSCRIPTIONS>>,
 }
 
@@ -327,7 +321,6 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         Self {
             subscribing: FixedVec::new(),
             exactly_once: FixedVec::new(),
-            held: Deque::new(),
             copying: None,
         }
     }
@@ -572,49 +565,7 @@ fn subscribed<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: u
         }
         Err(MqttError::Subscribe { code })
     };
-    if result.is_ok()
-        && let Some(source) = source
-    {
-        release_held(link, state, source.filter.as_str(), source.identifier);
-    }
     link.subscribed[held.index].signal((held.generation, result));
-}
-
-/// Hands the held deliveries `filter` matches to the subscriptions of its wire filter.
-fn release_held<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
-    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    filter: &str,
-    identifier: u32,
-) {
-    for _ in 0..state.held.len() {
-        let Some(delivery) = state.held.pop_front() else {
-            break;
-        };
-        if !matches(delivery.topic(), filter) {
-            // The deque had room for this one before it was taken out.
-            let _ = state.held.push_back(delivery);
-            continue;
-        }
-        let packet = delivery.packet;
-        let qos = delivery.qos;
-        let mut delivery = Some(delivery);
-        link.table.lock(|table| {
-            let mut table = table.borrow_mut();
-            let mut target = None;
-            table.reach(&[identifier], "", |member, _| target = Some(member));
-            if let (Some(member), Some(delivery)) = (target, delivery.take()) {
-                table.push(member, delivery);
-            }
-        });
-        match delivery {
-            Some(delivery) => {
-                let _ = state.held.push_back(delivery);
-            }
-            None if qos == Qos::ExactlyOnce => state.set_stage(packet, Stage::Delivered),
-            None => {}
-        }
-    }
 }
 
 /// Routes the PUBLISH in `buffer` to the subscriptions it was sent for.
@@ -665,22 +616,28 @@ async fn deliver<
         }
     }
     let mut targets = FixedVec::<usize, SUBSCRIPTIONS>::new();
-    link.table.lock(|table| {
-        table
-            .borrow_mut()
-            .reach(&buffer.identifiers, buffer.topic(), |member, _| {
-                let _ = targets.push(member);
-            });
-    });
-    if targets.is_empty() {
+    let routed = link.table.lock(|table| {
+        let mut table = table.borrow_mut();
+        table.reach(&buffer.identifiers, buffer.topic(), |member, _| {
+            let _ = targets.push(member);
+        });
+        if !targets.is_empty() {
+            return Some(buffer);
+        }
         // A `QoS` 0 delivery nobody takes is gone, as at-most-once allows; an acknowledged one
-        // waits for its subscription.
+        // waits for its subscription. It is held under the lock that found no route, so a
+        // subscription that joins finds it.
         if qos != Qos::AtMostOnce {
-            // The receive maximum bounds the held deliveries below the count of buffers.
-            let _ = state.held.push_back(buffer);
+            table.hold(buffer);
+        }
+        None
+    });
+    let Some(buffer) = routed else {
+        if qos == Qos::ExactlyOnce {
+            state.set_stage(packet, Stage::Delivered);
         }
         return Ok(());
-    }
+    };
     if qos == Qos::ExactlyOnce {
         state.set_stage(packet, Stage::Delivered);
     }

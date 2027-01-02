@@ -379,6 +379,11 @@ pub(crate) struct Table<const MESSAGES: usize, const PACKET: usize, const SUBSCR
     next_order: u32,
     /// The turn of each shared wire filter, by its identifier.
     turns: FixedVec<(u32, u32), SUBSCRIPTIONS>,
+    /// `QoS` 1 and 2 deliveries no subscription takes yet: a persistent session's server sends
+    /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
+    /// wait, unacknowledged, for the subscription that takes them; the session's receive maximum
+    /// bounds how many there are.
+    held: Deque<InboundLease<MESSAGES, PACKET>, MESSAGES>,
 }
 
 impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
@@ -390,10 +395,13 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             next_identifier: 0,
             next_order: 0,
             turns: FixedVec::new(),
+            held: Deque::new(),
         }
     }
 
-    /// Opens a subscription on `filter`, in the share group `share`.
+    /// Opens a subscription on `filter`, in the share group `share`. One that opens its wire
+    /// filter takes the held deliveries the filter matches in the same step, so no newer one gets
+    /// ahead of them.
     pub(crate) fn join(
         &mut self,
         filter: Name,
@@ -432,14 +440,44 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         entry.qos = qos;
         entry.identifier = identifier;
         entry.order = self.next_order;
+        let held = Held {
+            index,
+            generation: entry.generation,
+        };
+        if opened {
+            self.release_held(index);
+        }
         Ok(Joined {
-            held: Held {
-                index,
-                generation: entry.generation,
-            },
+            held,
             identifier,
             opened,
         })
+    }
+
+    /// Hands the held deliveries to the wire filter the entry at `index` has just opened, those
+    /// its filter matches.
+    fn release_held(&mut self, index: usize) {
+        let identifier = self.subscriptions[index].identifier;
+        for _ in 0..self.held.len() {
+            let Some(delivery) = self.held.pop_front() else {
+                break;
+            };
+            let member = matches(delivery.topic(), self.subscriptions[index].filter.as_str())
+                .then(|| self.take_turn(identifier))
+                .flatten();
+            if let Some(member) = member {
+                self.push(member, delivery);
+            } else {
+                // The deque had room for this one before it was taken out.
+                let _ = self.held.push_back(delivery);
+            }
+        }
+    }
+
+    /// Keeps a delivery no subscription takes yet.
+    pub(crate) fn hold(&mut self, delivery: InboundLease<MESSAGES, PACKET>) {
+        // The receive maximum bounds the held deliveries below the count of buffers.
+        let _ = self.held.push_back(delivery);
     }
 
     /// Frees the entry `held`, with every delivery still waiting in it: their buffers go back to
@@ -608,6 +646,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             }
         }
         self.turns.clear();
+        // The server sends them again when the session resumes.
+        self.held.clear();
     }
 }
 
