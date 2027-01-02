@@ -261,6 +261,38 @@ async fn a_publisher_waiting_for_an_identifier_makes_the_runner_read_on() {
     .expect("it leaves");
 }
 
+/// A publish given up while it waited for an identifier is no longer waited for: a full memory
+/// stops the reading again, and nothing is dropped.
+#[tokio::test]
+async fn a_publish_given_up_stops_counting_as_waiting() {
+    session!(4, 1 => runner, server, connected);
+    let mut subscriber = open!(runner, server, connected, "a", Qos::AtMostOnce);
+    let publisher = MqttPublish::default()
+        .qos(Qos::AtLeastOnce)
+        .pair(&connected)
+        .await
+        .expect("the policy pairs");
+    let payload: &[u8] = b"x";
+    drive!(
+        runner,
+        publisher.publish(OutgoingMessage::new("r", payload), None),
+        "the first publish leaves"
+    )
+    .expect("it leaves");
+    {
+        let mut waiting = pin!(publisher.publish(OutgoingMessage::new("r", payload), None));
+        assert!(poll!(&mut waiting).is_pending());
+    }
+    backlog(&mut server, "a", 1, 0, 40).await;
+    let mut numbers = Vec::new();
+    for _ in 0..STEPS {
+        assert!(poll!(&mut runner).is_pending());
+        numbers.extend(waiting!(subscriber));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(numbers, (0..40).collect::<Vec<u8>>());
+}
+
 /// With eight buffers three `QoS` 0 deliveries are in handlers at once: a batch ends there, and the
 /// subscription is not ready again until one of them is dropped.
 #[tokio::test]

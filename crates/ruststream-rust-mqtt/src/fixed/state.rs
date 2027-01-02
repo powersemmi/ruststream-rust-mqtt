@@ -221,8 +221,8 @@ struct Window {
     next: u16,
     used: FixedVec<u16, IN_FLIGHT>,
     limit: usize,
-    /// Whether a handle found every identifier taken and none has been freed since.
-    wanted: bool,
+    /// The handles that found every identifier taken and still wait for one.
+    waiting: usize,
     waiters: MultiWakerRegistration<4>,
 }
 
@@ -233,7 +233,7 @@ impl Window {
             next: 0,
             used: FixedVec::new(),
             limit: IN_FLIGHT,
-            wanted: false,
+            waiting: 0,
             waiters: MultiWakerRegistration::new(),
         }
     }
@@ -243,7 +243,6 @@ impl Window {
             return Poll::Ready(None);
         }
         if self.used.len() >= self.limit {
-            self.wanted = true;
             self.waiters.register(cx.waker());
             return Poll::Pending;
         }
@@ -261,7 +260,6 @@ impl Window {
     fn release(&mut self, packet: u16) {
         if let Some(at) = self.used.iter().position(|used| *used == packet) {
             self.used.swap_remove(at);
-            self.wanted = false;
             self.waiters.wake();
         }
     }
@@ -269,9 +267,32 @@ impl Window {
     fn reset(&mut self, open: bool, limit: usize) {
         self.open = open;
         self.used.clear();
-        self.wanted = false;
         self.limit = limit.clamp(1, IN_FLIGHT);
         self.waiters.wake();
+    }
+}
+
+/// Counts a handle among those that wait for an identifier, for as long as it does: a wait that
+/// is given up stops counting with its future.
+struct Waiting<'a> {
+    window: &'a Mutex<Lock, RefCell<Window>>,
+    counted: bool,
+}
+
+impl Waiting<'_> {
+    fn count(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            self.window.lock(|window| window.borrow_mut().waiting += 1);
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.window.lock(|window| window.borrow_mut().waiting -= 1);
+        }
     }
 }
 
@@ -842,9 +863,14 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 
     /// Waits for a packet identifier, or `None` once the session is over.
     pub(crate) async fn take_packet(&self) -> Option<u16> {
+        let mut waiting = Waiting {
+            window: &self.window,
+            counted: false,
+        };
         core::future::poll_fn(|cx| {
             let taken = self.window.lock(|window| window.borrow_mut().poll_take(cx));
             if taken.is_pending() {
+                waiting.count();
                 self.identifier_wanted.signal(());
             }
             taken
@@ -852,9 +878,12 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         .await
     }
 
-    /// Whether a handle waits for a packet identifier.
+    /// Whether a handle waits for a packet identifier and none is free.
     pub(crate) fn identifier_is_wanted(&self) -> bool {
-        self.window.lock(|window| window.borrow().wanted)
+        self.window.lock(|window| {
+            let window = window.borrow();
+            window.waiting > 0 && window.used.len() >= window.limit
+        })
     }
 
     pub(crate) fn release_packet(&self, packet: u16) {
