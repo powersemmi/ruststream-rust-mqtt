@@ -1,11 +1,13 @@
 //! What the suites share: the network the live suites run the runner over, the stand's address,
 //! and a fresh broker memory per broker.
 
+use core::future::{Future, ready};
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::hash_map::RandomState;
 use std::env;
 use std::hash::{BuildHasher, Hasher};
+use std::io;
 
 use embedded_io_adapters::tokio_1::FromTokio;
 use futures::StreamExt;
@@ -14,6 +16,7 @@ use ruststream_rust_mqtt::{
     ConnectedMqttBroker, MqttBroker, MqttConfig, MqttMessage, MqttPublish, MqttPublisher,
     MqttState, MqttSubscriber, MqttTopic, Network, Qos,
 };
+use tokio::io::{AsyncReadExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -80,6 +83,64 @@ pub(crate) fn auth_stand() -> Option<(String, String)> {
          name the authenticated listener"
     );
     url.zip(password)
+}
+
+/// A network in memory: the test is the server, and what it writes is there for the runner's
+/// next read.
+pub(crate) struct Wired(pub(crate) Option<DuplexStream>);
+
+impl Network for Wired {
+    type Stream<'net> = FromTokio<DuplexStream>;
+    type Error = io::Error;
+
+    fn connect(
+        &mut self,
+        _: &str,
+        _: u16,
+    ) -> impl Future<Output = Result<FromTokio<DuplexStream>, io::Error>> {
+        let stream = self.0.take().ok_or(io::ErrorKind::ConnectionRefused);
+        ready(stream.map(FromTokio::new).map_err(io::Error::from))
+    }
+
+    async fn sleep(duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// A PUBLISH to `topic` naming the subscription `identifiers`, at `QoS` 1 where it has a packet
+/// identifier and at `QoS` 0 where it has none. The packet stays under 128 bytes.
+pub(crate) fn publish_packet(
+    topic: &str,
+    identifiers: &[u8],
+    packet: Option<u8>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let short = |len: usize| u8::try_from(len).expect("a short packet");
+    let mut body = vec![0, short(topic.len())];
+    body.extend_from_slice(topic.as_bytes());
+    if let Some(packet) = packet {
+        body.extend_from_slice(&[0, packet]);
+    }
+    body.push(short(identifiers.len() * 2));
+    for identifier in identifiers {
+        body.extend_from_slice(&[0x0B, *identifier]);
+    }
+    body.extend_from_slice(payload);
+    let mut bytes = vec![
+        if packet.is_some() { 0x32 } else { 0x30 },
+        short(body.len()),
+    ];
+    bytes.extend(body);
+    bytes
+}
+
+/// The next packet the runner sent: its type byte and its body.
+pub(crate) async fn sent(server: &mut DuplexStream) -> (u8, Vec<u8>) {
+    let kind = server.read_u8().await.expect("a packet");
+    let len = server.read_u8().await.expect("its length");
+    let mut body = vec![0; usize::from(len)];
+    server.read_exact(&mut body).await.expect("its body");
+    (kind, body)
 }
 
 /// A fresh memory for one broker: a test builds many brokers, a firmware one.

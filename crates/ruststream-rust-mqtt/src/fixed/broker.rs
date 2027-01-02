@@ -202,7 +202,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             subscriber: Some(subscriber),
         };
         let session = link.session();
-        let packet = link.take_packet().await.ok_or(MqttError::NotConnected)?;
+        let packet = link.take_packet().await.ok_or_else(|| link.ended_with())?;
         let mut buffer = link.outbound.take().await;
         let Some(len) = wire::subscribe(
             &mut buffer.bytes,
@@ -251,9 +251,12 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Con
         let link = self.link;
         match link.mode() {
             Some(Mode::Wire) => {
-                link.closed.reset();
+                // One session per state, so its end is signalled once: nothing clears it, or an
+                // end between the look at the mode and this wait would be lost, and it is put back
+                // for the clone that shuts down beside this one.
                 link.commands.send(Command::Shutdown).await;
                 link.closed.wait().await;
+                link.closed.signal(());
             }
             #[cfg(feature = "testing")]
             Some(Mode::InProcess) => link.end_session(None),
@@ -300,4 +303,45 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> Sub
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedMqttBroker {
     _closed: (),
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::pin::pin;
+    use core::task::{Context, Waker};
+    use std::boxed::Box;
+
+    use super::*;
+
+    #[test]
+    fn a_shutdown_keeps_an_end_signalled_after_its_look_at_the_session() {
+        let link = Box::leak(Box::new(MqttState::<3, 128, 1>::new())).split();
+        link.set_phase(Phase::Open(Mode::Wire));
+        let connected = ConnectedMqttBroker { link };
+        // The runner's answer, arriving once the shutdown has seen an open session.
+        link.closed.signal(());
+        let shutdown = pin!(connected.shutdown());
+        assert!(
+            shutdown
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    }
+
+    #[test]
+    fn one_end_of_the_session_answers_the_shutdown_of_every_clone() {
+        let link = Box::leak(Box::new(MqttState::<3, 128, 1>::new())).split();
+        link.set_phase(Phase::Open(Mode::Wire));
+        let connected = ConnectedMqttBroker { link };
+        let mut first = pin!(connected.clone().shutdown());
+        let mut second = pin!(connected.shutdown());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        link.closed.signal(());
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+    }
 }

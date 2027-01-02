@@ -8,6 +8,7 @@
 
 use core::cell::RefCell;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -17,6 +18,8 @@ use embassy_sync::signal::Signal;
 use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use heapless::{Deque, Vec as FixedVec};
 use ruststream::Headers;
+use spin::RwLock;
+use spin::rwlock::{RwLockReadGuard, RwLockWriteGuard};
 
 use crate::fixed::error::MqttError;
 use crate::fixed::lease::{Lease, Pool};
@@ -85,30 +88,13 @@ impl<const PACKET: usize> Inbound<PACKET> {
     pub(crate) fn payload(&self) -> &[u8] {
         &self.bytes[self.payload.0..self.payload.1]
     }
-
-    /// Copies `other` into this buffer, for a second subscription the same packet reaches.
-    pub(crate) fn copy_from(&mut self, other: &Self) {
-        let end = other.payload.1.max(other.topic.1);
-        self.bytes[..end].copy_from_slice(&other.bytes[..end]);
-        self.topic = other.topic;
-        self.payload = other.payload;
-        self.headers.clone_from(&other.headers);
-        self.qos = other.qos;
-        self.packet = other.packet;
-        self.session = other.session;
-        self.identifiers.clone_from(&other.identifiers);
-        #[cfg(feature = "testing")]
-        {
-            self.counted = other.counted;
-        }
-    }
 }
 
 /// What a send buffer carries, which says what the runner does once it is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
     /// A PUBLISH: its publisher waits for the answer of the write.
-    Publish,
+    Publish(Qos),
     /// A SUBSCRIBE: its subscription waits for the server's SUBACK.
     Subscribe {
         packet: u16,
@@ -133,15 +119,18 @@ impl<const PACKET: usize> Outbound<PACKET> {
             bytes: [0; PACKET],
             len: 0,
             index: 0,
-            sent: Sent::Publish,
+            sent: Sent::Publish(Qos::AtMostOnce),
             session: 0,
         }
     }
 }
 
-/// A receive buffer out of the broker's pool.
-pub(crate) type InboundLease<const MESSAGES: usize, const PACKET: usize> =
-    Lease<Inbound<PACKET>, MESSAGES>;
+/// The receive buffer the runner writes a packet into.
+pub(crate) type Filling<const PACKET: usize> = RwLockWriteGuard<'static, Inbound<PACKET>>;
+
+/// A delivery: one read of a receive buffer. The subscriptions of one packet hold a read each, and
+/// the last one to go frees the buffer.
+pub(crate) type Delivery<const PACKET: usize> = RwLockReadGuard<'static, Inbound<PACKET>>;
 
 /// A send buffer out of the broker's pool.
 pub(crate) type OutboundLease<const PACKET: usize> = Lease<Outbound<PACKET>, OUTBOUND>;
@@ -154,6 +143,8 @@ pub(crate) enum Command<const PACKET: usize> {
     Ack { packet: u16, qos: Qos, session: u32 },
     /// Ends the session: a DISCONNECT, then every handle is told the broker is closed.
     Shutdown,
+    /// A handle started to wait for a packet identifier, which starts the limit of the wait.
+    IdentifierWanted,
 }
 
 /// How a connected broker reaches its subscriptions.
@@ -194,6 +185,26 @@ struct Answer<const PACKET: usize> {
     waker: WakerRegistration,
 }
 
+/// How the receive buffers beside the reader's own are shared out. One buffer is the reader's and
+/// never goes into a queue; the server's share and the handlers' `QoS` 0 share make up the rest,
+/// the larger half for the server. The model of a session reads the same function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shares {
+    /// The `QoS` 1 and 2 deliveries the server may have in flight: the receive maximum.
+    pub(crate) server: usize,
+    /// The `QoS` 0 deliveries the handlers may hold at once.
+    pub(crate) handlers_qos0: usize,
+}
+
+/// The shares of `messages` receive buffers.
+pub(crate) const fn shares(messages: usize) -> Shares {
+    let handlers_qos0 = (messages - 1) / 2;
+    Shares {
+        server: messages - 1 - handlers_qos0,
+        handlers_qos0,
+    }
+}
+
 /// The packet identifiers of the `QoS` 1 and 2 publishes and the subscribes the server has not
 /// answered yet. The server's receive maximum bounds how many publishes are in flight.
 struct Window {
@@ -201,6 +212,13 @@ struct Window {
     next: u16,
     used: FixedVec<u16, IN_FLIGHT>,
     limit: usize,
+    /// How many identifiers were given back, which the runner reads to tell that one became free.
+    freed: u32,
+    /// The handles that found every identifier taken and still wait for one.
+    waiting: usize,
+    /// A [`Command::IdentifierWanted`] went to the runner and it has not since found that nobody
+    /// waits.
+    told: bool,
     waiters: MultiWakerRegistration<4>,
 }
 
@@ -211,6 +229,9 @@ impl Window {
             next: 0,
             used: FixedVec::new(),
             limit: IN_FLIGHT,
+            freed: 0,
+            waiting: 0,
+            told: false,
             waiters: MultiWakerRegistration::new(),
         }
     }
@@ -237,6 +258,7 @@ impl Window {
     fn release(&mut self, packet: u16) {
         if let Some(at) = self.used.iter().position(|used| *used == packet) {
             self.used.swap_remove(at);
+            self.freed = self.freed.wrapping_add(1);
             self.waiters.wake();
         }
     }
@@ -244,8 +266,33 @@ impl Window {
     fn reset(&mut self, open: bool, limit: usize) {
         self.open = open;
         self.used.clear();
+        self.told = false;
         self.limit = limit.clamp(1, IN_FLIGHT);
         self.waiters.wake();
+    }
+}
+
+/// Counts a handle among those that wait for an identifier, for as long as it does: a wait that
+/// is given up stops counting with its future.
+struct Waiting<'a> {
+    window: &'a Mutex<Lock, RefCell<Window>>,
+    counted: bool,
+}
+
+impl Waiting<'_> {
+    fn count(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            self.window.lock(|window| window.borrow_mut().waiting += 1);
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.window.lock(|window| window.borrow_mut().waiting -= 1);
+        }
     }
 }
 
@@ -310,7 +357,7 @@ struct Subscription<const MESSAGES: usize, const PACKET: usize> {
     /// The order the subscriptions of one wire filter take their turns in.
     order: u32,
     /// Every receive buffer may wait here, so a push never finds it full.
-    queue: Deque<InboundLease<MESSAGES, PACKET>, MESSAGES>,
+    queue: Deque<Delivery<PACKET>, MESSAGES>,
     reader: WakerRegistration,
 }
 
@@ -329,8 +376,45 @@ impl<const MESSAGES: usize, const PACKET: usize> Subscription<MESSAGES, PACKET> 
         }
     }
 
+    /// How many of the queued deliveries read `buffer`. Not inlined, here and below: a walk over
+    /// the subscriptions is unrolled, and this one is long.
+    #[inline(never)]
+    fn reads(&self, buffer: *const Inbound<PACKET>) -> usize {
+        let mut reads = 0;
+        for delivery in &self.queue {
+            reads += usize::from(core::ptr::eq(&**delivery, buffer));
+        }
+        reads
+    }
+
+    /// Takes the reads of `buffer` out of the queue.
+    #[inline(never)]
+    fn take_out(&mut self, buffer: *const Inbound<PACKET>) {
+        for _ in 0..self.queue.len() {
+            if let Some(delivery) = self.queue.pop_front()
+                && !core::ptr::eq(&*delivery, buffer)
+            {
+                // The deque had room for this one before it was taken out.
+                let _ = self.queue.push_back(delivery);
+            }
+        }
+    }
+
     fn is_open(&self) -> bool {
         self.standing == Standing::Open
+    }
+
+    /// Whether a delivery reaches this entry: the server names the subscriptions it sent it for
+    /// by their identifiers, and one that names none reaches every filter its topic matches.
+    // Inlined into `reach`, which asks it of every entry for every delivery.
+    #[inline(always)]
+    fn takes(&self, identifiers: &[u32], topic: &str) -> bool {
+        self.is_open()
+            && if identifiers.is_empty() {
+                matches(topic, self.filter.as_str())
+            } else {
+                identifiers.contains(&self.identifier)
+            }
     }
 }
 
@@ -358,6 +442,14 @@ pub(crate) struct Table<const MESSAGES: usize, const PACKET: usize, const SUBSCR
     next_order: u32,
     /// The turn of each shared wire filter, by its identifier.
     turns: FixedVec<(u32, u32), SUBSCRIPTIONS>,
+    /// `QoS` 1 and 2 deliveries no subscription takes yet: a persistent session's server sends
+    /// what it kept right after the CONNACK, before the app opens its subscriptions again. They
+    /// wait, unacknowledged, for the subscription that takes them; the session's receive maximum
+    /// bounds how many there are.
+    held: Deque<Delivery<PACKET>, MESSAGES>,
+    /// The `QoS` 0 deliveries the handlers hold, at most their share of the buffers: one more
+    /// could leave no buffer for a delivery the server counts as in flight.
+    qos0_in_handlers: usize,
 }
 
 impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
@@ -369,10 +461,14 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             next_identifier: 0,
             next_order: 0,
             turns: FixedVec::new(),
+            held: Deque::new(),
+            qos0_in_handlers: 0,
         }
     }
 
-    /// Opens a subscription on `filter`, in the share group `share`.
+    /// Opens a subscription on `filter`, in the share group `share`. One that opens its wire
+    /// filter takes the held deliveries the filter matches in the same step, so no newer one gets
+    /// ahead of them.
     pub(crate) fn join(
         &mut self,
         filter: Name,
@@ -411,14 +507,46 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         entry.qos = qos;
         entry.identifier = identifier;
         entry.order = self.next_order;
+        let held = Held {
+            index,
+            generation: entry.generation,
+        };
+        if opened {
+            self.release_held(index);
+        }
         Ok(Joined {
-            held: Held {
-                index,
-                generation: entry.generation,
-            },
+            held,
             identifier,
             opened,
         })
+    }
+
+    /// Hands the held deliveries to the wire filter the entry at `index` has just opened, those
+    /// its filter matches.
+    fn release_held(&mut self, index: usize) {
+        let identifier = self.subscriptions[index].identifier;
+        for _ in 0..self.held.len() {
+            let Some(delivery) = self.held.pop_front() else {
+                break;
+            };
+            let member = matches(delivery.topic(), self.subscriptions[index].filter.as_str())
+                .then(|| self.take_turn(identifier))
+                .flatten();
+            if let Some(member) = member {
+                self.push(member, delivery);
+            } else {
+                // The deque had room for this one before it was taken out.
+                let _ = self.held.push_back(delivery);
+            }
+        }
+    }
+
+    /// Keeps a delivery no subscription takes yet. Every one of them awaits an acknowledgement,
+    /// so one more than the receive maximum is refused: `false` then.
+    #[must_use]
+    pub(crate) fn hold(&mut self, delivery: Delivery<PACKET>) -> bool {
+        // The deque has room for a delivery in every buffer.
+        self.held.len() < shares(MESSAGES).server && self.held.push_back(delivery).is_ok()
     }
 
     /// Frees the entry `held`, with every delivery still waiting in it: their buffers go back to
@@ -452,9 +580,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         })
     }
 
-    /// The subscriptions a delivery reaches, one per wire filter: the server names the
-    /// subscriptions it sent it for by their identifiers, and a delivery that names none reaches
-    /// every filter its topic matches. The subscriptions of one wire filter take it in turn.
+    /// The subscriptions a delivery reaches, one per wire filter. The subscriptions of one wire
+    /// filter take it in turn.
     pub(crate) fn reach(
         &mut self,
         identifiers: &[u32],
@@ -464,15 +591,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         let mut seen = FixedVec::<u32, SUBSCRIPTIONS>::new();
         for at in 0..SUBSCRIPTIONS {
             let entry = &self.subscriptions[at];
-            if !entry.is_open() || seen.contains(&entry.identifier) {
-                continue;
-            }
-            let reached = if identifiers.is_empty() {
-                matches(topic, entry.filter.as_str())
-            } else {
-                identifiers.contains(&entry.identifier)
-            };
-            if !reached {
+            if seen.contains(&entry.identifier) || !entry.takes(identifiers, topic) {
                 continue;
             }
             let identifier = entry.identifier;
@@ -482,6 +601,55 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
                 visit(member, self.subscriptions[member].qos);
             }
         }
+    }
+
+    /// A subscription a delivery reaches, found without taking any turn.
+    pub(crate) fn reached(&self, identifiers: &[u32], topic: &str) -> Option<usize> {
+        self.subscriptions
+            .iter()
+            .position(|entry| entry.takes(identifiers, topic))
+    }
+
+    /// The filter of the subscription at `index`.
+    pub(crate) fn filter(&self, index: usize) -> Name {
+        self.subscriptions[index].filter.clone()
+    }
+
+    /// Takes the oldest `QoS` 0 delivery whose every read is a queued one, out of every queue it
+    /// waits in, and gives the first subscription it waited for and its size. `readers` counts the
+    /// reads of a delivery's buffer.
+    ///
+    /// Plain loops in a function of its own: the road is rare, and it is what a device pays in
+    /// flash.
+    #[inline(never)]
+    fn evict_qos0(
+        &mut self,
+        readers: impl Fn(&Inbound<PACKET>) -> usize,
+    ) -> Option<(usize, usize)> {
+        let mut found = None;
+        'look: for (at, entry) in self.subscriptions.iter().enumerate() {
+            for delivery in &entry.queue {
+                let buffer = core::ptr::from_ref(&**delivery);
+                if delivery.qos == Qos::AtMostOnce && readers(delivery) == self.queued(buffer) {
+                    found = Some((at, buffer, delivery.payload().len()));
+                    break 'look;
+                }
+            }
+        }
+        let (first, buffer, bytes) = found?;
+        for entry in &mut self.subscriptions {
+            entry.take_out(buffer);
+        }
+        Some((first, bytes))
+    }
+
+    /// How many queued deliveries read `buffer`.
+    fn queued(&self, buffer: *const Inbound<PACKET>) -> usize {
+        let mut reads = 0;
+        for entry in &self.subscriptions {
+            reads += entry.reads(buffer);
+        }
+        reads
     }
 
     /// The member of the wire filter `identifier` whose turn it is.
@@ -531,11 +699,45 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 
     /// Hands `delivery` to the subscription at `index`.
-    pub(crate) fn push(&mut self, index: usize, delivery: InboundLease<MESSAGES, PACKET>) {
+    pub(crate) fn push(&mut self, index: usize, delivery: Delivery<PACKET>) {
         let entry = &mut self.subscriptions[index];
         // Every receive buffer fits in one queue.
         let _ = entry.queue.push_back(delivery);
         entry.reader.wake();
+    }
+
+    /// Whether the oldest delivery of the entry at `index` may go to a handler now.
+    fn may_hand_out(&self, index: usize) -> bool {
+        self.subscriptions[index]
+            .queue
+            .front()
+            .is_some_and(|delivery| {
+                delivery.qos != Qos::AtMostOnce
+                    || self.qos0_in_handlers < shares(MESSAGES).handlers_qos0
+            })
+    }
+
+    /// The oldest delivery of the entry at `index` for a handler, unless the handlers hold their
+    /// share of `QoS` 0 deliveries and it is one of them.
+    fn hand_out(&mut self, index: usize) -> Option<Delivery<PACKET>> {
+        if !self.may_hand_out(index) {
+            return None;
+        }
+        let delivery = self.subscriptions[index].queue.pop_front()?;
+        if delivery.qos == Qos::AtMostOnce {
+            self.qos0_in_handlers += 1;
+        }
+        Some(delivery)
+    }
+
+    /// A handler let go of a `QoS` 0 delivery: a subscription that waited for its place is woken.
+    pub(crate) fn release_qos0(&mut self) {
+        if self.qos0_in_handlers == shares(MESSAGES).handlers_qos0 {
+            for entry in &mut self.subscriptions {
+                entry.reader.wake();
+            }
+        }
+        self.qos0_in_handlers = self.qos0_in_handlers.saturating_sub(1);
     }
 
     /// The next delivery of the entry `held`, or its end.
@@ -544,37 +746,40 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         &mut self,
         held: Held,
         cx: &Context<'_>,
-    ) -> Poll<Option<Result<InboundLease<MESSAGES, PACKET>, MqttError>>> {
-        let entry = &mut self.subscriptions[held.index];
-        if entry.generation != held.generation {
+    ) -> Poll<Option<Result<Delivery<PACKET>, MqttError>>> {
+        if self.subscriptions[held.index].generation != held.generation {
             return Poll::Ready(None);
         }
-        if let Some(delivery) = entry.queue.pop_front() {
+        if let Some(delivery) = self.hand_out(held.index) {
             return Poll::Ready(Some(Ok(delivery)));
         }
+        let entry = &mut self.subscriptions[held.index];
         match &mut entry.standing {
-            Standing::Open => {
+            Standing::Ended(error) if entry.queue.is_empty() => Poll::Ready(error.take().map(Err)),
+            Standing::Open | Standing::Ended(_) => {
                 entry.reader.register(cx.waker());
                 Poll::Pending
             }
-            Standing::Ended(error) => Poll::Ready(error.take().map(Err)),
             Standing::Free => Poll::Ready(None),
         }
     }
 
     /// The next delivery of the entry `held` that waits already.
-    pub(crate) fn try_next(&mut self, held: Held) -> Option<InboundLease<MESSAGES, PACKET>> {
-        let entry = &mut self.subscriptions[held.index];
-        if entry.generation != held.generation {
+    pub(crate) fn try_next(&mut self, held: Held) -> Option<Delivery<PACKET>> {
+        if self.subscriptions[held.index].generation != held.generation {
             return None;
         }
-        entry.queue.pop_front()
+        self.hand_out(held.index)
     }
 
-    /// Whether the next poll of the entry `held` could yield.
+    /// Whether the entry `held` is to be polled.
+    ///
+    /// A queue that holds something says yes even while the handlers hold their share of `QoS` 0:
+    /// the embedded app does not poll a stream that says no, and the wake that queued the delivery
+    /// is spent, so the poll has to register anew.
     pub(crate) fn may_be_ready(&self, held: Held) -> bool {
         let entry = &self.subscriptions[held.index];
-        entry.generation != held.generation || !entry.is_open() || !entry.queue.is_empty()
+        entry.generation != held.generation || !entry.queue.is_empty() || !entry.is_open()
     }
 
     /// Ends every open subscription: its stream yields what waits and then ends, with `error`
@@ -587,6 +792,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             }
         }
         self.turns.clear();
+        // The server sends them again when the session resumes.
+        self.held.clear();
     }
 }
 
@@ -607,13 +814,17 @@ pub(crate) struct Link<const MESSAGES: usize, const PACKET: usize, const SUBSCRI
     /// The runner's answer to a `shutdown`.
     pub(crate) closed: Signal<Lock, ()>,
     pub(crate) commands: Channel<Lock, Command<PACKET>, COMMANDS>,
-    pub(crate) inbound: Pool<Inbound<PACKET>, MESSAGES>,
+    /// The receive buffers. A free one is one that takes a write.
+    inbound: [RwLock<Inbound<PACKET>>; MESSAGES],
     pub(crate) outbound: Pool<Outbound<PACKET>, OUTBOUND>,
     answers: Mutex<Lock, RefCell<[Answer<PACKET>; OUTBOUND]>>,
     /// The server's answer to each subscription's SUBSCRIBE, with the generation it was for.
     pub(crate) subscribed: [Signal<Lock, Subscribed>; SUBSCRIPTIONS],
     pub(crate) table: Mutex<Lock, RefCell<Table<MESSAGES, PACKET, SUBSCRIPTIONS>>>,
     window: Mutex<Lock, RefCell<Window>>,
+    /// A waiter found the channel full, so its word never reached the runner. Written under the
+    /// window's lock, and read without it after each command.
+    untold: AtomicBool,
     #[cfg(feature = "testing")]
     pub(crate) harness: Harness,
 }
@@ -630,7 +841,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             connected: Signal::new(),
             closed: Signal::new(),
             commands: Channel::new(),
-            inbound: Pool::new(),
+            inbound: [const { RwLock::new(Inbound::new()) }; MESSAGES],
             outbound: Pool::new(),
             answers: Mutex::new(RefCell::new(
                 [const {
@@ -643,9 +854,47 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             subscribed: [const { Signal::new() }; SUBSCRIPTIONS],
             table: Mutex::new(RefCell::new(Table::new())),
             window: Mutex::new(RefCell::new(Window::new())),
+            untold: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             harness: Harness::new(),
         }
+    }
+
+    /// A free receive buffer, or `None` while every one is read or written.
+    #[inline(always)]
+    pub(crate) fn free_buffer(&'static self) -> Option<Filling<PACKET>> {
+        // The counts are plain loads; a try is an atomic update, which a target without
+        // compare-and-swap does in a critical section.
+        self.inbound.iter().find_map(|buffer| {
+            (buffer.reader_count() == 0 && buffer.writer_count() == 0)
+                .then(|| buffer.try_write())
+                .flatten()
+        })
+    }
+
+    /// The lock of the buffer `delivery` reads.
+    pub(crate) fn lock_of(
+        &'static self,
+        delivery: &Inbound<PACKET>,
+    ) -> &'static RwLock<Inbound<PACKET>> {
+        let Some(lock) = self
+            .inbound
+            .iter()
+            .find(|lock| core::ptr::eq(lock.as_mut_ptr(), delivery))
+        else {
+            unreachable!("a delivery reads one of the broker's receive buffers");
+        };
+        lock
+    }
+
+    /// Takes a queued `QoS` 0 delivery no handler holds out of every queue it waits in, for its
+    /// buffer, and gives one of the subscriptions it waited for and its size.
+    pub(crate) fn evict_qos0(&'static self) -> Option<(usize, usize)> {
+        self.table.lock(|table| {
+            table
+                .borrow_mut()
+                .evict_qos0(|delivery| self.lock_of(delivery).reader_count())
+        })
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -690,8 +939,75 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 
     /// Waits for a packet identifier, or `None` once the session is over.
     pub(crate) async fn take_packet(&self) -> Option<u16> {
-        core::future::poll_fn(|cx| self.window.lock(|window| window.borrow_mut().poll_take(cx)))
-            .await
+        let mut waiting = Waiting {
+            window: &self.window,
+            counted: false,
+        };
+        core::future::poll_fn(|cx| {
+            let taken = self.window.lock(|window| window.borrow_mut().poll_take(cx));
+            if taken.is_pending() {
+                waiting.count();
+                self.tell_of_the_wait();
+            }
+            taken
+        })
+        .await
+    }
+
+    /// Tells the runner that a handle waits, unless it knows already. A full channel takes
+    /// nothing: the runner has commands to take, and it looks for itself after each.
+    fn tell_of_the_wait(&self) {
+        // One lock over the check and the send: the runner cannot forget in between.
+        self.window.lock(|window| {
+            let mut window = window.borrow_mut();
+            if !window.told {
+                window.told = self.commands.try_send(Command::IdentifierWanted).is_ok();
+                if !window.told {
+                    self.untold.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    /// The error a handle reports for a session that ended under its wait for an identifier.
+    pub(crate) fn ended_with(&self) -> MqttError {
+        match self.phase() {
+            Phase::Closed(Some(error)) => error,
+            _ => MqttError::NotConnected,
+        }
+    }
+
+    /// The error of a publish that waited for an identifier as the session ended: nothing of it
+    /// was written.
+    pub(crate) fn not_sent(&self) -> MqttError {
+        match self.phase() {
+            Phase::Closed(Some(error)) => MqttError::NotSent(error.reason()),
+            _ => MqttError::NotConnected,
+        }
+    }
+
+    /// Whether a waiter found the channel full since the runner last found nobody waiting.
+    pub(crate) fn a_word_was_lost(&self) -> bool {
+        self.untold.load(Ordering::Relaxed)
+    }
+
+    /// Whether a handle waits for a packet identifier and none is free, as the runner asks it:
+    /// a `false` is also the runner forgetting what it was told, so a waiter tells it again.
+    pub(crate) fn identifier_is_wanted(&self) -> bool {
+        self.window.lock(|window| {
+            let mut window = window.borrow_mut();
+            let wanted = window.waiting > 0 && window.used.len() >= window.limit;
+            window.told &= wanted;
+            if !wanted {
+                self.untold.store(false, Ordering::Relaxed);
+            }
+            wanted
+        })
+    }
+
+    /// How many identifiers were given back so far.
+    pub(crate) fn freed_identifiers(&self) -> u32 {
+        self.window.lock(|window| window.borrow().freed)
     }
 
     pub(crate) fn release_packet(&self, packet: u16) {
@@ -796,7 +1112,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     /// Answers the handle that sent `buffer` that the session is over.
     pub(crate) fn refuse(&self, buffer: OutboundLease<PACKET>) {
         match buffer.sent {
-            Sent::Publish => self.answer(buffer, Err(MqttError::NotConnected)),
+            Sent::Publish(_) => self.answer(buffer, Err(MqttError::NotConnected)),
             Sent::Subscribe {
                 subscription,
                 generation,
@@ -815,10 +1131,15 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 /// [`MqttBroker::new`](crate::MqttBroker::new). Its size is fixed by three numbers:
 ///
 /// - `MESSAGES`: the receive buffers. Each delivery holds one from its arrival until the handler
-///   settles it, so this is how many deliveries wait or are in hand at once. The session asks the
-///   server to keep at most one fewer `QoS` 1 and 2 deliveries in flight, so a buffer stays free
-///   for the server's answers; the runner stops reading the connection while every buffer is
-///   held. At least two.
+///   settles it, so this is how many deliveries wait or are in hand at once. One buffer is the
+///   one the runner reads into, and the session asks the server to keep at most half of the
+///   others, rounded up, `QoS` 1 and 2 deliveries in flight; the handlers hold the rest of them,
+///   rounded down, in `QoS` 0 deliveries at once. The connection is always read: a `QoS` 0
+///   delivery that finds no free buffer is dropped, a `QoS` 1 or 2 one takes the buffer of a
+///   queued `QoS` 0 delivery, and the count of the dropped is logged. A packet several
+///   subscriptions read takes one buffer. At least three, one to read into, one for the server and
+///   one for a handler: fewer does not compile. Twenty retained `QoS` 0 values that arrive while
+///   the handler is busy with the first need 21: one for each and one to read into.
 /// - `PACKET`: the bytes of each receive and send buffer, the largest packet in either direction.
 ///   The session announces it to the server as its maximum packet size, so the server never
 ///   sends a larger one, and a larger publish is refused before it is sent.
@@ -848,7 +1169,6 @@ pub struct MqttState<
     const SUBSCRIPTIONS: usize = 8,
 > {
     link: Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
-    inbound: [Inbound<PACKET>; MESSAGES],
     outbound: [Outbound<PACKET>; OUTBOUND],
 }
 
@@ -871,10 +1191,12 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     pub const fn new() -> Self {
         const {
             assert!(
-                MESSAGES >= 2,
-                "an MqttState holds at least two receive buffers: one stays free for the packets \
-                 the session reads while the others wait for their handlers"
+                MESSAGES >= 3,
+                "MqttState needs MESSAGES of at least 3: one buffer to read into, one for the \
+                 server and one for a handler"
             );
+        }
+        const {
             assert!(
                 PACKET >= 64,
                 "an MqttState's packets hold at least 64 bytes"
@@ -886,21 +1208,13 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         }
         Self {
             link: Link::new(),
-            inbound: [const { Inbound::new() }; MESSAGES],
             outbound: [const { Outbound::new() }; OUTBOUND],
         }
     }
 
     /// Hands every buffer to its pool and returns the state the handles share.
     pub(crate) fn split(&'static mut self) -> &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS> {
-        let Self {
-            link,
-            inbound,
-            outbound,
-        } = self;
-        for buffer in inbound.iter_mut() {
-            link.inbound.put(buffer);
-        }
+        let Self { link, outbound } = self;
         for (index, buffer) in outbound.iter_mut().enumerate() {
             buffer.index = index;
             link.outbound.put(buffer);
@@ -926,5 +1240,124 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize> fmt
             .field("packet", &PACKET)
             .field("subscriptions", &SUBSCRIPTIONS)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::Future;
+    use core::pin::{Pin, pin};
+    use core::task::Waker;
+
+    use super::*;
+
+    type Small = Link<3, 128, 1>;
+
+    /// A session whose server allows one publish in flight.
+    fn open() -> Small {
+        let link = Small::new();
+        link.begin_session(Mode::Wire, 1, 128);
+        link
+    }
+
+    fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Takes the one identifier, which every later wait finds taken.
+    fn take(link: &Small) -> u16 {
+        match poll(pin!(link.take_packet())) {
+            Poll::Ready(Some(packet)) => packet,
+            _ => panic!("an identifier is free"),
+        }
+    }
+
+    /// The words the waiters left in the channel, which it is emptied of.
+    fn words(link: &Small) -> usize {
+        core::iter::from_fn(|| link.commands.try_receive().ok())
+            .filter(|command| matches!(command, Command::IdentifierWanted))
+            .count()
+    }
+
+    #[test]
+    fn a_waiter_tells_the_runner_once_however_often_it_is_polled() {
+        let link = open();
+        take(&link);
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+        // The runner reads the word, looks, and keeps the wait in mind.
+        assert!(link.identifier_is_wanted());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 0);
+    }
+
+    #[test]
+    fn two_waiters_are_one_word_and_the_one_left_is_still_wanted() {
+        let link = open();
+        take(&link);
+        let mut left = pin!(link.take_packet());
+        {
+            let mut given_up = pin!(link.take_packet());
+            assert!(poll(given_up.as_mut()).is_pending());
+            assert!(poll(left.as_mut()).is_pending());
+        }
+        assert_eq!(words(&link), 1);
+        assert!(link.identifier_is_wanted());
+    }
+
+    #[test]
+    fn a_wait_begun_again_after_the_runner_looked_is_told_again() {
+        let link = open();
+        take(&link);
+        {
+            let mut wait = pin!(link.take_packet());
+            assert!(poll(wait.as_mut()).is_pending());
+        }
+        assert_eq!(words(&link), 1);
+        assert!(!link.identifier_is_wanted(), "the wait was given up");
+        assert!(poll(pin!(link.take_packet())).is_pending());
+        assert_eq!(words(&link), 1);
+    }
+
+    #[test]
+    fn an_identifier_taken_past_a_waiter_is_told_again() {
+        let link = open();
+        let first = take(&link);
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+        link.release_packet(first);
+        assert!(!link.identifier_is_wanted(), "an identifier is free");
+        take(&link);
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+    }
+
+    #[test]
+    fn a_full_channel_takes_no_word_and_the_wait_is_wanted_all_the_same() {
+        let link = open();
+        take(&link);
+        while link.commands.try_send(Command::Shutdown).is_ok() {}
+        let mut wait = pin!(link.take_packet());
+        assert!(poll(wait.as_mut()).is_pending());
+        assert!(link.identifier_is_wanted());
+        assert_eq!(words(&link), 0);
+        // With room again the next poll tells it.
+        assert!(poll(wait.as_mut()).is_pending());
+        assert_eq!(words(&link), 1);
+    }
+
+    #[test]
+    fn the_server_gets_the_larger_half_of_the_buffers_beside_the_readers() {
+        for (messages, server, handlers_qos0) in [(3, 1, 1), (4, 2, 1), (5, 2, 2), (8, 4, 3)] {
+            let shares = shares(messages);
+            assert_eq!(
+                (shares.server, shares.handlers_qos0),
+                (server, handlers_qos0),
+                "{messages}"
+            );
+        }
     }
 }

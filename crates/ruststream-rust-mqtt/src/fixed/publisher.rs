@@ -128,7 +128,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         let packet = if qos == Qos::AtMostOnce {
             0
         } else {
-            let packet = link.take_packet().await.ok_or(MqttError::NotConnected)?;
+            let packet = link.take_packet().await.ok_or_else(|| link.not_sent())?;
             held.packet = Some(packet);
             packet
         };
@@ -145,7 +145,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
                 packet,
             },
         )?;
-        buffer.sent = Sent::Publish;
+        buffer.sent = Sent::Publish(qos);
         buffer.session = session;
         let index = buffer.index;
         link.expect_answer(index);

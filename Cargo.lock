@@ -1304,6 +1304,7 @@ dependencies = [
  "futures",
  "futures-core",
  "heapless",
+ "log",
  "serde",
  "serde_json",
  "spin 0.12.3",
@@ -1444,10 +1445,12 @@ dependencies = [
  "futures",
  "futures-core",
  "heapless",
+ "log",
  "rust-mqtt",
  "ruststream",
  "ruststream-example-suite",
  "serde",
+ "spin 0.12.3",
  "static_cell",
  "thiserror",
  "tokio",
@@ -1670,6 +1673,9 @@ name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "stable_deref_trait"

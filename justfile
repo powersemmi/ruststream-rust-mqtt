@@ -29,7 +29,7 @@ check:
 test:
     cargo test --workspace --all-features --tests
     cargo test --workspace --all-features --doc
-    cargo test --manifest-path checks/noalloc/Cargo.toml
+    RUN_UI_TESTS=1 cargo test --manifest-path checks/noalloc/Cargo.toml
 
 # The live stand: mosquitto with an anonymous and an authenticated listener.
 brokers-up:

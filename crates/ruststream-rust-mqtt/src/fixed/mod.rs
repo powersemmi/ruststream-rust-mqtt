@@ -5,9 +5,12 @@
 
 mod broker;
 mod config;
+mod deadline;
 mod error;
 mod lease;
 mod message;
+#[cfg(test)]
+mod model;
 mod publisher;
 mod runner;
 mod source;
@@ -19,7 +22,7 @@ mod wire;
 
 pub use broker::{ClosedMqttBroker, ConnectedMqttBroker, MqttBroker};
 pub use config::MqttConfig;
-pub use error::MqttError;
+pub use error::{Awaited, MqttError};
 pub use message::MqttMessage;
 pub use publisher::{MqttPublish, MqttPublisher};
 pub use runner::MqttRunner;

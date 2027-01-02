@@ -10,29 +10,33 @@
 //! filter matches its topic, at the lesser of the two qualities of service; a share group takes
 //! one copy, which its members take in turn. A subscription that is not shared receives the
 //! retained messages its filter matches when it opens. An acknowledgement after the broker shut
-//! down is refused.
+//! down is refused. A delivery enters its queue however many wait: the `QoS` 0 drop is left out,
+//! so a test that publishes faster than its handlers take loses nothing.
 //!
 //! What belongs to the server and is left to the live mode: a persistent session and its
 //! redelivery, the receive-maximum window, the protocol handshakes behind `QoS` 1 and 2, and a
 //! server's access control.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::future::{Future, ready};
 
 use embassy_sync::blocking_mutex::Mutex;
+use rust_mqtt::types::{MqttString, TopicName};
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{Bytes, HeaderMap, OutgoingMessage, RawMessage};
 
-use crate::heap::broker::{Backend, ConnectedMqttBroker, DELIVERIES_PER_SUBSCRIPTION, MqttBroker};
+use crate::heap::broker::{Backend, ConnectedMqttBroker, MqttBroker};
 use crate::heap::error::MqttError;
 use crate::heap::link::{RawLock, Shared};
 use crate::heap::message::{Acker, Body, MqttMessage};
 use crate::heap::publisher::{check_headers, check_topic};
 use crate::heap::queue::Queue;
 use crate::heap::routes::{Member, Routes};
+use crate::heap::runner::USER_PROPERTIES;
 use crate::heap::source::MqttFilter;
 use crate::heap::subscriber::{Detach, MqttSubscriber};
 use crate::qos::Qos;
@@ -112,9 +116,15 @@ impl Bus {
     }
 
     /// Opens a subscription and hands it the retained messages its filter matches.
-    pub(crate) fn subscribe(self: &Shared<Self>, filter: &MqttFilter) -> MqttSubscriber {
-        let queue = Shared::new(Queue::new(DELIVERIES_PER_SUBSCRIPTION));
+    pub(crate) fn subscribe(
+        self: &Shared<Self>,
+        filter: &MqttFilter,
+    ) -> Result<MqttSubscriber, MqttError> {
+        if !self.is_open() {
+            return Err(MqttError::NotConnected);
+        }
         let wire_filter = filter.wire_filter();
+        let queue = Shared::new(Queue::new(&wire_filter, filter.buffer_size().get()));
         let qos = filter.qos_value();
         let (joined, retained) = self.server.lock(|server| {
             let mut server = server.borrow_mut();
@@ -141,9 +151,14 @@ impl Bus {
                 retained.headers,
                 retained.qos.lesser(qos),
             );
-            Self::hand_over(&queue, message);
+            // The server's `QoS` 0 drop is left out: a test that publishes faster than its handlers
+            // take loses nothing.
+            queue.push_held(message);
         }
-        MqttSubscriber::new(queue, Detach::Local(Shared::clone(self), joined.member))
+        Ok(MqttSubscriber::new(
+            queue,
+            Detach::Local(Shared::clone(self), joined.member),
+        ))
     }
 
     /// Takes a subscription of the app out.
@@ -163,6 +178,7 @@ impl Bus {
             return Err(MqttError::NotConnected);
         }
         check_headers(message.name(), message.headers())?;
+        check_properties(message.name(), message.headers())?;
         self.receive(message, qos, retain);
         Ok(())
     }
@@ -209,7 +225,9 @@ impl Bus {
         });
         for (queue, qos) in targets {
             let message = self.message(topic.into(), payload.clone(), headers.clone(), qos);
-            Self::hand_over(&queue, message);
+            // The server's `QoS` 0 drop is left out: a test that publishes faster than its handlers
+            // take loses nothing.
+            queue.push_held(message);
         }
     }
 
@@ -225,19 +243,39 @@ impl Bus {
         MqttMessage::new(Body::Local { topic, payload }, headers, qos, acker)
             .counted(self.coordinator().as_ref().map(InFlight::new))
     }
+}
 
-    /// Puts a delivery into its subscription's queue.
-    fn hand_over(queue: &Queue, message: MqttMessage) {
-        if let Err(refused) = queue.push(message) {
-            // A server stops sending to a client whose window is full; the test outran the
-            // capacity its handlers drain, which is a test to fix rather than a message to lose.
-            panic!(
-                "the in-process MQTT subscription holds {DELIVERIES_PER_SUBSCRIPTION} deliveries \
-                 and refused the one to {:?}: settle the deliveries before publishing more",
-                refused.topic()
-            );
+/// What the wire path refuses while it encodes a publish, past [`check_headers`]: a `reply-to`
+/// that is no topic name, and more user properties than a packet of the client carries.
+fn check_properties(topic: &str, headers: &HeaderMap) -> Result<(), MqttError> {
+    let refused = |reason: String| {
+        Err(MqttError::Publish {
+            topic: topic.into(),
+            reason,
+        })
+    };
+    let mut properties = 0;
+    for (name, value) in headers.iter() {
+        match name {
+            "content-type" | "correlation-id" => {}
+            "reply-to" => {
+                let response = core::str::from_utf8(value)
+                    .ok()
+                    .and_then(|text| MqttString::from_str(text).ok())
+                    .and_then(TopicName::new);
+                if response.is_none() {
+                    return refused("the reply-to header is not a topic".into());
+                }
+            }
+            _ => properties += 1,
         }
     }
+    if properties > USER_PROPERTIES {
+        return refused(format!(
+            "a publish carries at most {USER_PROPERTIES} user properties"
+        ));
+    }
+    Ok(())
 }
 
 // The compio harness finds a broker by its type, so the broker lists itself.
@@ -337,10 +375,10 @@ mod tests {
     use core::task::Poll;
 
     use futures::{StreamExt, poll};
-    use ruststream::runtime::PublishExt;
+    use ruststream::runtime::{PublishError, PublishExt};
     use ruststream::{
-        AckError, ConnectedBroker, IncomingMessage, Outgoing, PublishPolicy, Serialized, Settle,
-        Subscriber, SubscriptionSource,
+        AckError, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing, PublishPolicy, Serialized,
+        Settle, Subscribe, Subscriber, SubscriptionSource, nonzero,
     };
 
     use super::*;
@@ -409,6 +447,32 @@ mod tests {
             );
             assert_eq!(
                 next(&mut at_most).await,
+                Some((b"b".to_vec(), Qos::AtMostOnce))
+            );
+        });
+    }
+
+    #[test]
+    fn a_test_that_publishes_faster_than_its_handler_takes_loses_nothing() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let mut subscriber = MqttTopic::new("q/t")
+                .qos(Qos::AtMostOnce)
+                .buffer(nonzero!(1))
+                .subscribe(&connected)
+                .await
+                .expect("the subscription opens");
+            let once = publisher(&connected, MqttPublish::default()).await;
+
+            send(&once, "q/t", b"a").await;
+            send(&once, "q/t", b"b").await;
+
+            assert_eq!(
+                next(&mut subscriber).await,
+                Some((b"a".to_vec(), Qos::AtMostOnce))
+            );
+            assert_eq!(
+                next(&mut subscriber).await,
                 Some((b"b".to_vec(), Qos::AtMostOnce))
             );
         });
@@ -501,6 +565,26 @@ mod tests {
                 next(&mut all).await,
                 Some((b"shut".to_vec(), Qos::AtMostOnce))
             );
+        });
+    }
+
+    #[test]
+    fn a_subscription_holds_as_many_retained_messages_as_its_buffer() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let retained = publisher(&connected, MqttPublish::default().retain(true)).await;
+            for index in 0..20 {
+                send(&retained, &format!("config/{index}"), b"set").await;
+            }
+
+            let mut settings = MqttFilter::new("config/+")
+                .buffer(nonzero!(20))
+                .subscribe(&connected)
+                .await
+                .expect("the subscription opens");
+            for _ in 0..20 {
+                assert!(next(&mut settings).await.is_some());
+            }
         });
     }
 
@@ -600,6 +684,93 @@ mod tests {
                 Some((b"x".to_vec(), Qos::AtLeastOnce))
             );
             assert_eq!(next(&mut miss).await, None);
+        });
+    }
+
+    #[test]
+    fn a_subscription_cannot_be_opened_after_a_clone_shut_the_session_down() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let mut open = MqttTopic::new("q/t")
+                .subscribe(&connected)
+                .await
+                .expect("the subscription opens");
+            connected
+                .clone()
+                .shutdown()
+                .await
+                .expect("the session ends");
+
+            let by_name = Subscribe::subscribe(&connected, "q/t").await;
+            assert!(
+                matches!(by_name, Err(MqttError::NotConnected)),
+                "{by_name:?}"
+            );
+            let by_topic = MqttTopic::new("q/t").subscribe(&connected).await;
+            assert!(
+                matches!(by_topic, Err(MqttError::NotConnected)),
+                "{by_topic:?}"
+            );
+            let by_filter = MqttFilter::new("q/+").subscribe(&connected).await;
+            assert!(
+                matches!(by_filter, Err(MqttError::NotConnected)),
+                "{by_filter:?}"
+            );
+            assert!(next_ended(&mut open).await);
+        });
+    }
+
+    async fn refusal(publisher: &MqttPublisher, headers: HeaderMap) -> Option<MqttError> {
+        let refused = publisher
+            .message(&Frame(b"x"))
+            .to("q/t")
+            .with_headers(headers)
+            .publish()
+            .await
+            .err()?;
+        match refused {
+            PublishError::Publish { source, .. } => Some(source),
+            other => panic!("the publish failed before it reached the broker: {other}"),
+        }
+    }
+
+    #[test]
+    fn a_publish_with_more_user_properties_than_the_wire_carries_is_refused() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let publisher = publisher(&connected, MqttPublish::default()).await;
+            let mut headers = HeaderMap::new();
+            // The named properties are MQTT's own and do not count among the user's.
+            headers.insert("content-type", "text/plain");
+            headers.insert("reply-to", "q/replies");
+            headers.insert("correlation-id", "1");
+            for index in 0..16 {
+                headers.insert(format!("h{index}"), "v");
+            }
+            assert!(refusal(&publisher, headers.clone()).await.is_none());
+            headers.insert("one-too-many", "v");
+            let refused = refusal(&publisher, headers).await;
+            assert!(
+                matches!(refused, Some(MqttError::Publish { .. })),
+                "{refused:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_publish_whose_reply_to_is_no_topic_is_refused() {
+        embassy_futures::block_on(async {
+            let connected = connected().await;
+            let publisher = publisher(&connected, MqttPublish::default()).await;
+            for reply_to in ["q/#", "q/+", ""] {
+                let mut headers = HeaderMap::new();
+                headers.insert("reply-to", reply_to);
+                let refused = refusal(&publisher, headers).await;
+                assert!(
+                    matches!(refused, Some(MqttError::Publish { .. })),
+                    "{reply_to:?}: {refused:?}"
+                );
+            }
         });
     }
 }

@@ -43,8 +43,10 @@ Each of the three is a step that completes without waiting for the others, so th
 The runner takes a receive buffer from the pool, reads one packet into it, exactly as long as the fixed header says, and decodes it as a view over those bytes.
 A PUBLISH goes to the subscription that matches it, and the delivery holds the buffer: its topic and payload are slices of it.
 The buffer returns to the pool when the handler settles the delivery.
-When every receive buffer is held, the runner stops reading the connection until a handler settles one.
-That is the flow control of the device, and the number of buffers is the `MESSAGES` of the [memory](../components/broker/memory.md).
+The connection is always read.
+A `QoS` 0 delivery that finds no free buffer is dropped, and a `QoS` 1 or 2 one takes the buffer of a queued `QoS` 0 delivery.
+The receive maximum bounds the `QoS` 1 and 2 deliveries, so none of them is dropped.
+The number of buffers is the `MESSAGES` of the [memory](../components/broker/memory.md).
 
 A publish is encoded by the publisher into one of two send buffers and the runner writes it.
 The buffer returns to the pool when the runner has written the packet, and a publisher waits for a free one when both are in use.
@@ -65,7 +67,7 @@ flowchart LR
     subgraph link["shared link"]
         commands["commands (32)"]
         slots["staging slots (8)"]
-        queues["delivery queues (16 each)"]
+        queues["delivery queues (16 each by default)"]
     end
     runner["MqttRunner"]
     server[("MQTT server")]
@@ -84,9 +86,10 @@ The runner is the only code that touches the client.
 It serves one loop: packets from the server, commands from the handles and the keep-alive timer.
 Each of the three is a step that completes without waiting for the others, so the acknowledgement of a handler never waits behind a read.
 
-A subscription has a queue of 16 deliveries.
-When a queue is full, the runner stops reading the connection until the handler takes one.
-That is the flow control of the crate.
+A subscription has a queue of 16 deliveries, and [`.buffer(..)`](../components/subscriptions/buffer.md) on its descriptor sets another size.
+The connection is always read.
+A QoS 0 delivery that finds its queue full is dropped and logged.
+A QoS 1 or 2 delivery enters it all the same, in order, and the receive maximum of 32 that the session announces bounds how many do.
 
 A publish copies its bytes into one of 8 staging slots and sends the runner a command.
 The slot comes back to the pool when the runner has written the packet.

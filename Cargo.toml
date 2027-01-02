@@ -12,6 +12,9 @@ repository = "https://github.com/powersemmi/ruststream-rust-mqtt"
 authors = ["RustStream contributors"]
 
 [workspace.dependencies]
+# The lock of a receive buffer: a word of readers per buffer. Only `try_read` and `try_write` are
+# used, so nothing ever spins on it.
+spin = { version = "0.12", default-features = false, features = ["rwlock", "portable_atomic"] }
 ruststream-rust-mqtt = { path = "crates/ruststream-rust-mqtt" }
 ruststream = { version = "0.8.2", default-features = false }
 

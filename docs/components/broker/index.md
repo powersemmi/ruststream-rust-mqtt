@@ -24,6 +24,22 @@ The broker moves through three types.
 `connect` consumes the broker and returns a [`ConnectedMqttBroker`](api:ruststream_rust_mqtt::ConnectedMqttBroker), and `shutdown` consumes that and returns a [`ClosedMqttBroker`](api:ruststream_rust_mqtt::ClosedMqttBroker).
 A publisher the service kept across the shutdown answers [`MqttError::NotConnected`](api:ruststream_rust_mqtt::MqttError::NotConnected).
 
+## When the session ends on its own
+
+A lost connection ends every subscription's stream, and the app's run returns once all of them ended.
+[`Control::stream_ended`](api:ruststream::runtime::Control::stream_ended) then reads `true`, which is how device code tells this from a run that was asked to stop before it connects again.
+
+The wait for an answer of the server, a `SUBACK` or an acknowledgement that frees a place for a publish, is limited to the keep-alive interval, and past it the session ends with [`MqttError::NoAnswer`](api:ruststream_rust_mqtt::MqttError::NoAnswer).
+The answer stands behind what the server has queued for the client, so the keep-alive has to be longer than the time the link takes to carry that queue: the queue in bytes over the rate of the link.
+A queue of 1000 messages of 1 KiB inside a keep-alive of a minute needs 17 KB/s.
+A server may also drop the answer when that queue is full.
+
+Without a heap, a server that sends more `QoS` 1 and 2 messages than the [receive maximum](./memory.md) it was given ends the session with [`MqttError::ReceiveMaximumExceeded`](api:ruststream_rust_mqtt::MqttError::ReceiveMaximumExceeded).
+
+A stream that outruns the link for good is past any deadline: publish and subscribe it at `QoS` 1 (the lower of the two applies to a delivery), or start with a fresh session.
+A start that fails loses the `QoS` 0 messages that had piled up, and the next start does not read them.
+Without a keep-alive the wait has no limit, and a start may wait for ever.
+
 ## The two variants
 
 The crate has two variants, chosen by its `alloc` feature, and each fits one kind of build.

@@ -43,10 +43,10 @@ async fn more_qos_2_messages_than_a_window_complete_their_handshakes() {
     more_than_a_window_in_a_row(Qos::ExactlyOnce, "window-2").await;
 }
 
-/// The broker announces a receive maximum one below its receive buffers. While handlers hold
-/// every delivery the server may send, the runner reads nothing more; once they settle, the rest
+/// The broker announces the server's share of its receive buffers as the receive maximum. While
+/// handlers hold that many deliveries the server sends nothing more; once they settle, the rest
 /// arrives in order and nothing is lost.
-async fn held_deliveries_stop_the_reading(qos: Qos, name: &str) {
+async fn held_deliveries_hold_the_server_back(qos: Qos, name: &str) {
     let Some(url) = stand() else { return };
     let topic = topic(name);
     let receiver = connect(live_broker(&url)).await;
@@ -57,21 +57,21 @@ async fn held_deliveries_stop_the_reading(qos: Qos, name: &str) {
         publish(&publisher, topic, &index.to_be_bytes()).await;
     }
 
-    // The memory holds 4 buffers: 3 deliveries are in hand, and the fourth waits at the server.
+    // The memory holds 4 buffers: 2 deliveries are in hand, and the third waits at the server.
     let mut held = Vec::new();
-    for index in 0..3u32 {
+    for index in 0..2u32 {
         let delivery = next(&mut subscriber).await;
         assert_eq!(delivery.payload(), index.to_be_bytes());
         held.push(delivery);
     }
     assert!(
         next_if_any(&mut subscriber).await.is_none(),
-        "nothing more is delivered while the handlers hold every buffer"
+        "nothing more is delivered while the handlers hold the receive maximum"
     );
     for delivery in held {
         delivery.ack().await.expect("the delivery acknowledges");
     }
-    for index in 3..12u32 {
+    for index in 2..12u32 {
         let delivery = next(&mut subscriber).await;
         assert_eq!(delivery.payload(), index.to_be_bytes());
         delivery.ack().await.expect("the delivery acknowledges");
@@ -83,13 +83,13 @@ async fn held_deliveries_stop_the_reading(qos: Qos, name: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qos_1_deliveries_held_by_handlers_stop_the_reading_and_resume_when_settled() {
-    held_deliveries_stop_the_reading(Qos::AtLeastOnce, "held-1").await;
+async fn qos_1_deliveries_held_by_handlers_hold_the_server_back_and_resume_when_settled() {
+    held_deliveries_hold_the_server_back(Qos::AtLeastOnce, "held-1").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qos_2_deliveries_held_by_handlers_stop_the_reading_and_resume_when_settled() {
-    held_deliveries_stop_the_reading(Qos::ExactlyOnce, "held-2").await;
+async fn qos_2_deliveries_held_by_handlers_hold_the_server_back_and_resume_when_settled() {
+    held_deliveries_hold_the_server_back(Qos::ExactlyOnce, "held-2").await;
 }
 
 /// A subscription queue is as long as the memory's buffers, so a burst larger than that waits at
@@ -99,7 +99,7 @@ async fn a_burst_larger_than_the_memory_is_delivered_without_loss() {
     let Some(url) = stand() else { return };
     let topic = topic("burst");
     let config = MqttConfig::new(leak(url.clone())).client_id(unique_client_id("burst"));
-    let receiver = connect(broker_with::<2, 512, 2>(config)).await;
+    let receiver = connect(broker_with::<3, 512, 2>(config)).await;
     let mut subscriber = open(&receiver, topic, Qos::AtLeastOnce).await;
     let sender = connect(live_broker(&url)).await;
     let publisher = publisher_of(&sender, MqttPublish::default().qos(Qos::AtLeastOnce)).await;

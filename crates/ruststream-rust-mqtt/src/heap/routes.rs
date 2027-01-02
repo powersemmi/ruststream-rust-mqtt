@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::heap::link::Shared;
+use crate::heap::message::MqttMessage;
 use crate::heap::queue::Queue;
 use crate::qos::Qos;
 use crate::topic::matches;
@@ -60,10 +61,15 @@ pub(crate) struct Routes {
     table: Vec<Route>,
     next_identifier: u32,
     next_member: Member,
+    /// Deliveries of a resumed session that no subscription takes yet. They stay,
+    /// unacknowledged, until a route joins that takes them; the server's receive maximum bounds
+    /// how many there are.
+    held: Vec<MqttMessage>,
 }
 
 impl Routes {
-    /// Adds a subscription of the app on `wire_filter`.
+    /// Adds a subscription of the app on `wire_filter`. A new route's queue takes the held
+    /// deliveries its filter matches in the same step, so no newer one gets ahead of them.
     pub(crate) fn join(&mut self, wire_filter: &str, qos: Qos, queue: Shared<Queue>) -> Joined {
         self.next_member += 1;
         let member = self.next_member;
@@ -82,6 +88,13 @@ impl Routes {
         // Identifiers start at one: zero is a protocol error.
         self.next_identifier += 1;
         let identifier = self.next_identifier;
+        let filter = plain_filter(wire_filter);
+        for message in self
+            .held
+            .extract_if(.., |message| matches(message.topic(), filter))
+        {
+            queue.push_held(message);
+        }
         self.table.push(Route {
             identifier,
             wire_filter: wire_filter.into(),
@@ -94,6 +107,11 @@ impl Routes {
             member,
             opened: true,
         }
+    }
+
+    /// Keeps a delivery no route takes yet.
+    pub(crate) fn hold(&mut self, message: MqttMessage) {
+        self.held.push(message);
     }
 
     /// Takes a subscription of the app out; the route goes with its last member.
@@ -136,8 +154,10 @@ impl Routes {
             .map(|route| route.turn % route.members.len())
     }
 
-    /// Empties the table and hands back every queue, to be closed.
+    /// Empties the table and hands back every queue, to be closed. What is held goes with the
+    /// session: the server sends it again.
     pub(crate) fn drain_queues(&mut self) -> Vec<Shared<Queue>> {
+        self.held.clear();
         self.table
             .drain(..)
             .flat_map(|route| route.members.into_iter().map(|(_, queue)| queue))

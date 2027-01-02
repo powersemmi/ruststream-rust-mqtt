@@ -77,6 +77,12 @@ impl MqttConfig {
     }
 
     /// How long the connection stays quiet before the broker sends a ping. Zero turns pings off.
+    /// A server may name another interval in its answer to the connection, and that one then
+    /// counts.
+    ///
+    /// The keep-alive is also the limit on an awaited answer of the server, a `SUBACK` or an
+    /// acknowledgement a publish waits for: past it the session ends with
+    /// [`MqttError::NoAnswer`](crate::MqttError::NoAnswer). Zero takes the limit away.
     pub const fn keep_alive(mut self, keep_alive: Duration) -> Self {
         self.keep_alive = keep_alive;
         self

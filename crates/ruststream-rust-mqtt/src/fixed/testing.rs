@@ -7,6 +7,9 @@
 //! a PUBLISH from the server, so a delivery holds a buffer of the broker's memory and a publish
 //! too large for it is refused.
 //!
+//! No `QoS` 0 delivery is dropped here. Once every receive buffer is held, a publish fails instead:
+//! a publish of the service returns an error, and a publish of the test panics.
+//!
 //! The transport is a model of the server. A publish reaches every subscription whose filter
 //! matches its topic, at the lesser of the two qualities of service; a share group takes one
 //! copy, which its members take in turn. A subscription that is not shared receives the retained
@@ -20,6 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::future::{Future, ready};
+use spin::rwlock::RwLockWriteGuard;
 
 use assert_no_alloc::permit_alloc;
 use embassy_sync::blocking_mutex::Mutex;
@@ -103,7 +107,7 @@ impl Harness {
         retain: bool,
     ) -> Result<(), MqttError> {
         // The server refuses what a live publish could not send, before it records anything.
-        let mut scratch = link.inbound.try_take().ok_or(full())?;
+        let mut scratch = link.free_buffer().ok_or(full())?;
         wire::publish(
             &mut scratch.bytes,
             PACKET,
@@ -172,7 +176,7 @@ impl Harness {
     ) {
         // A server stops sending to a client whose window is full; the test outran the capacity
         // its handlers drain, which is a test to fix rather than a message to lose.
-        let Some(mut buffer) = link.inbound.try_take() else {
+        let Some(mut buffer) = link.free_buffer() else {
             panic!(
                 "the in-process MQTT subscription to {topic:?} found every receive buffer held: {}",
                 full()
@@ -208,8 +212,11 @@ impl Harness {
         } else {
             buffer.counted = false;
         }
-        link.table
-            .lock(|table| table.borrow_mut().push(member, buffer));
+        link.table.lock(|table| {
+            table
+                .borrow_mut()
+                .push(member, RwLockWriteGuard::downgrade(buffer))
+        });
     }
 
     /// A subscription opened: one that is not shared and opened its wire filter receives the

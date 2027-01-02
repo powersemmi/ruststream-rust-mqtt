@@ -32,6 +32,7 @@ embedded-io-async = "0.7"
 embassy-sync = "0.9"
 embassy-futures = "0.1.2"
 heapless = { version = "0.9", default-features = false }
+spin = { version = "0.12", default-features = false, features = ["rwlock", "portable_atomic"] }
 futures-core = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false }
 embassy-net = { version = "0.9", features = ["tcp", "dns", "proto-ipv4", "medium-ip"], optional = true }
@@ -39,9 +40,11 @@ embassy-time = { version = "0.5.1", optional = true }
 assert_no_alloc = { version = "1.1.2", optional = true }
 
 [dev-dependencies]
-ruststream = { version = "0.8.2", default-features = false, features = ["testing", "macros", "embassy", "conformance"] }
+ruststream = { version = "0.8.2", default-features = false, features = ["testing", "macros", "embassy", "conformance", "log"] }
+log = { version = "0.4", features = ["std"] }
 static_cell = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util"] }
+trybuild = "1.0.122"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util", "io-util"] }
 # The live suites run the runner on tokio, over a TCP stream the adapter lends embedded-io.
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 # The lock of the broker's state on a host.
@@ -57,6 +60,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("alloc", "
 [[test]]
 name = "suite"
 path = "tests/main.rs"
+
+# A binary of its own: it installs the process's logger.
+[[test]]
+name = "log"
+path = "tests/log.rs"
 
 # The device examples the site shows, built without `alloc` from the crate's own example files;
 # each carries its tests, which `cargo test` runs.

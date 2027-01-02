@@ -36,6 +36,7 @@ compio = ["alloc", "ruststream/compio", "dep:compio"]
 testing = ["ruststream/testing", "dep:assert_no_alloc"]
 
 [dependencies]
+spin.workspace = true
 ruststream.workspace = true
 rust-mqtt = { workspace = true, features = ["v5", "alloc"], optional = true }
 # The protocol of the device variant: packets decode as views over the broker's own receive buffer
@@ -55,9 +56,10 @@ compio = { workspace = true, optional = true }
 assert_no_alloc = { version = "1.1.2", optional = true }
 
 [dev-dependencies]
-ruststream = { workspace = true, features = ["alloc", "testing", "macros", "json", "embassy", "conformance"] }
+ruststream = { workspace = true, features = ["alloc", "testing", "macros", "json", "embassy", "conformance", "log"] }
+log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "test-util"] }
 # The live suites run the runner on tokio, over a TCP stream the adapter lends embedded-io.
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 # The lock of the broker's state next to the harness's multi-thread runtime, on a host.
@@ -83,6 +85,16 @@ path = "tests/main.rs"
 [[test]]
 name = "examples"
 path = "tests/examples.rs"
+
+# A binary of its own: it installs the process's logger.
+[[test]]
+name = "drops"
+path = "tests/drops.rs"
+
+# A binary of its own, for the same reason.
+[[test]]
+name = "session_end"
+path = "tests/session_end.rs"
 
 # --- examples ---
 
@@ -120,6 +132,15 @@ required-features = ["testing"]
 [[example]]
 name = "manual_mqtt_subscriptions_topic"
 path = "examples/manual/mqtt_subscriptions_topic.rs"
+required-features = ["testing"]
+
+[[example]]
+name = "mqtt_subscriptions_buffer"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_mqtt_subscriptions_buffer"
+path = "examples/manual/mqtt_subscriptions_buffer.rs"
 required-features = ["testing"]
 
 [[example]]

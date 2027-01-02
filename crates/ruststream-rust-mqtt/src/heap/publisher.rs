@@ -156,12 +156,12 @@ async fn send<'msg>(
     });
     slot.done.reset();
     link.commands.send(Command::Publish(index)).await;
-    // A runner that stopped meanwhile answers every slot as it goes; one that stopped before
-    // this publish was staged left the broker closed, which this check reads.
-    let answer = if link.is_open() {
+    // A runner that stopped meanwhile answers every slot as it goes. A publish staged after
+    // that has no answer and reaches no runner.
+    let answer = if link.is_open() || slot.done.signaled() {
         slot.done.wait().await
     } else {
-        Err(MqttError::NotConnected)
+        Err(link.not_sent(name))
     };
     let headers = slot
         .staged

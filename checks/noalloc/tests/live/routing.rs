@@ -1,6 +1,6 @@
 //! Which subscription a delivery reaches: overlapping filters of one session, and share groups.
 
-use ruststream::{AckError, ConnectedBroker, IncomingMessage, Settle};
+use ruststream::{ConnectedBroker, IncomingMessage, Settle};
 use ruststream_rust_mqtt::{MqttFilter, MqttPublish, MqttSubscriber, MqttTopic, Qos};
 
 use crate::support::{
@@ -29,19 +29,9 @@ async fn one_packet_reaches_two_overlapping_subscriptions() {
     let second = next(&mut on_wildcard).await;
     assert_eq!((first.payload(), first.topic()), (&b"both"[..], exact));
     assert_eq!((second.payload(), second.topic()), (&b"both"[..], exact));
-    // One packet carries one acknowledgement; the subscription that holds a copy of it has none to
-    // send.
-    let settled = [first.ack().await, second.ack().await];
-    assert!(
-        settled.iter().any(Result::is_ok),
-        "one holds the acknowledgement"
-    );
-    assert!(
-        settled
-            .iter()
-            .all(|result| matches!(result, Ok(()) | Err(AckError::Unsupported))),
-        "the other has none to send: {settled:?}"
-    );
+    // One packet carries one acknowledgement, which goes once both have settled it.
+    first.ack().await.expect("one part is settled");
+    second.ack().await.expect("the other part is settled");
 
     // Neither got the message twice, and the wildcard alone takes the topic the exact one lacks.
     publish(&publisher, other, b"only the wildcard").await;

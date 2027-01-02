@@ -10,6 +10,8 @@ mod error;
 mod in_process;
 mod link;
 mod message;
+#[cfg(test)]
+mod model;
 mod publisher;
 mod queue;
 mod routes;
