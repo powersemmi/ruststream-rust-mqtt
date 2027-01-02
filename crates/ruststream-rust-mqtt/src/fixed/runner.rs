@@ -383,6 +383,10 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     }
 }
 
+/// How many packets are read before a turn looks at the commands and the ping timer first: a
+/// socket that always has a packet would keep both waiting for as long as it does.
+const PACKETS_IN_A_ROW: u32 = 32;
+
 /// The keep-alive timer: due once nothing went out for the interval, never when pings are off.
 async fn ping_after<N: Network>(keep_alive: Duration) {
     if keep_alive.is_zero() {
@@ -426,6 +430,7 @@ async fn serve<
     let mut suback_armed = Armed::new();
     let mut identifier = pin!(None);
     let mut identifier_armed = Armed::new();
+    let mut packets = 0;
     loop {
         if state.drops.is_due() && !state.awaits_an_answer(link) {
             Drops::report(state.drops.due());
@@ -464,8 +469,19 @@ async fn serve<
                 Either::Second(Either4::Fourth(())) => Woken::IdentifierWanted,
             }
         } else {
+            let others_first = packets == PACKETS_IN_A_ROW;
+            if others_first {
+                packets = 0;
+            }
+            let read = async {
+                // Not ready on its first poll, so the arms after this one get theirs.
+                if others_first {
+                    yield_now().await;
+                }
+                reader.fill(link, stream).await
+            };
             let work = select4(
-                reader.fill(link, stream),
+                read,
                 link.commands.receive(),
                 ping.as_mut(),
                 link.identifier_wanted.wait(),
@@ -480,7 +496,10 @@ async fn serve<
             }
         };
         let step = match woken {
-            Woken::Packet(framed) => on_packet(link, stream, reader, state, framed?).await?,
+            Woken::Packet(framed) => {
+                packets += 1;
+                on_packet(link, stream, reader, state, framed?).await?
+            }
             Woken::Buffer(buffer) => {
                 give_buffer(link, reader, state, Some(buffer));
                 Step::Continue
