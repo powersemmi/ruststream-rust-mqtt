@@ -250,6 +250,10 @@ struct State<'net> {
     held_back: bool,
     /// The number of the last delivery that went to several subscriptions.
     fans: u32,
+    /// The packets that reached several subscriptions and are not acknowledged yet, each with
+    /// how many of its parts are still to be settled. The server's receive maximum bounds them;
+    /// empty, and without storage, until the first such packet.
+    split: Vec<(PacketIdentifier, u8)>,
 }
 
 /// A SUBSCRIBE on its way.
@@ -327,6 +331,31 @@ impl State<'_> {
         self.waiting.is_some() || !self.pending.is_empty()
     }
 
+    /// A packet that names several subscriptions was sent once for all of them: each receives a
+    /// part, and the server gets its acknowledgement once every one of the `parts` is settled.
+    fn expect_parts(&mut self, packet: Option<PacketIdentifier>, parts: usize) {
+        if let Some(packet) = packet
+            && parts > 1
+        {
+            let parts = u8::try_from(parts).expect("no more parts than identifiers");
+            self.split.push((packet, parts));
+        }
+    }
+
+    /// Counts one settlement of `packet`. Whether the server may have its acknowledgement: this
+    /// was the only delivery of the packet, or the last of its parts.
+    fn last_part(&mut self, packet: PacketIdentifier) -> bool {
+        let Some(at) = self.split.iter().position(|(split, _)| *split == packet) else {
+            return true;
+        };
+        self.split[at].1 -= 1;
+        let last = self.split[at].1 == 0;
+        if last {
+            self.split.swap_remove(at);
+        }
+        last
+    }
+
     /// Closes the count of dropped deliveries once no answer is awaited.
     fn end_wait(&mut self) {
         if !self.awaited() {
@@ -351,6 +380,7 @@ async fn serve<N: Network, Stream: Read + Write>(
         stopping: false,
         held_back: false,
         fans: 0,
+        split: Vec::new(),
     };
     let ended = drive::<N, _>(link, client, &mut state, keep_alive).await;
     // A shutdown refuses the held publish itself, so only a failure leaves one here.
@@ -485,8 +515,10 @@ async fn drive<'net, N: Network + 'net, Stream: Read + Write>(
                 state.waiting = Some(HeldPublish::take(link, index));
             }
             Either4::Third(Command::Ack { packet, qos }) => {
-                ping.set(rearm());
-                acknowledge(client, qos, packet).await?;
+                if state.last_part(packet) {
+                    ping.set(rearm());
+                    acknowledge(client, qos, packet).await?;
+                }
                 continue;
             }
             Either4::Third(Command::Subscribe(request)) => {

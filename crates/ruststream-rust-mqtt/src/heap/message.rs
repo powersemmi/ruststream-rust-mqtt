@@ -51,6 +51,12 @@ pub(crate) enum Acker {
 /// redeliver when a persistent session resumes; `nack(false)` acknowledges it, which is how a
 /// delivery is dropped.
 ///
+/// A PUBLISH the server sends once for several subscriptions reaches each of them as a delivery
+/// of its own. The server gets its acknowledgement once every one of them is acknowledged or
+/// dropped with `nack(false)`. If one is not (`nack(true)`, a retry, a delivery or a subscription
+/// dropped unsettled), none is sent, and a resumed session brings the message to all of them
+/// again, those that had settled it included.
+///
 /// Headers are the MQTT 5 user properties; the content type, response topic and correlation
 /// data arrive as the `content-type`, `reply-to` and `correlation-id` headers.
 ///

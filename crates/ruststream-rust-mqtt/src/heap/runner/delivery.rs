@@ -9,7 +9,9 @@ use core::task::{Context, Poll};
 use embedded_io_async::{Read, Write};
 use rust_mqtt::client::event::Publish;
 use rust_mqtt::client::options::TopicReference;
-use rust_mqtt::types::{IdentifiedQoS, MqttBinary, MqttString, MqttStringPair, TopicName};
+use rust_mqtt::types::{
+    IdentifiedQoS, MqttBinary, MqttString, MqttStringPair, PacketIdentifier, TopicName,
+};
 use ruststream::HeaderMap;
 use ruststream::diagnostics::warn;
 
@@ -29,7 +31,8 @@ pub(super) struct Parked {
 }
 
 /// The part a set-aside delivery has in one that went to several subscriptions and is to be
-/// acknowledged: a copy, or the one that owns the acknowledgement. Both carry its number.
+/// acknowledged: a copy, or the first one, which keeps the packet's own buffers. Both carry its
+/// number.
 #[derive(Clone, Copy)]
 enum Fan {
     Copy(u32),
@@ -99,6 +102,14 @@ pub(super) fn unpark(parked: &mut Vec<Parked>) {
             at += 1;
         }
     }
+}
+
+/// The settlement of one delivery of `packet`; `None` where the packet carries none.
+fn acker(link: &Shared<Link>, packet: Option<PacketIdentifier>) -> Option<Acker> {
+    Some(Acker::Wire {
+        packet: packet?,
+        link: Shared::clone(link),
+    })
 }
 
 /// Routes a PUBLISH to the subscriptions it was sent for.
@@ -174,8 +185,7 @@ pub(super) async fn deliver<Stream: Read + Write>(
     else {
         return Ok(());
     };
-    // A packet that names several subscriptions was sent once for all of them: every other one
-    // receives a copy that settles nothing, and the first owns the acknowledgement.
+    state.expect_parts(packet, targets.len());
     let parked = state.parked.len();
     let fan = packet.filter(|_| !others.is_empty()).map(|_| {
         state.fans = state.fans.wrapping_add(1);
@@ -193,7 +203,7 @@ pub(super) async fn deliver<Stream: Read + Write>(
             },
             headers.clone(),
             qos,
-            None,
+            acker(link, packet),
         );
         place(state, queue, copy, fan.map(Fan::Copy));
     }
@@ -204,16 +214,13 @@ pub(super) async fn deliver<Stream: Read + Write>(
         },
         headers,
         qos,
-        packet.map(|packet| Acker::Wire {
-            link: Shared::clone(link),
-            packet,
-        }),
+        acker(link, packet),
     );
     place_owner(state, owner, delivery, fan, parked);
     Ok(())
 }
 
-/// Places the delivery that owns the acknowledgement, after its copies: `before` is how many
+/// Places the delivery that keeps the packet's own buffers, after its copies: `before` is how many
 /// deliveries were set aside when the first copy was placed, `fan` the number the copies carry.
 #[inline]
 fn place_owner(
@@ -319,6 +326,7 @@ mod tests {
             stopping: false,
             held_back: false,
             fans: 0,
+            split: Vec::new(),
         }
     }
 

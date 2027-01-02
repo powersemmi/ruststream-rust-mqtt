@@ -6,4 +6,5 @@ mod keep_alive;
 mod refusal;
 mod session;
 mod session_edges;
+mod shared_packet;
 mod waits;
