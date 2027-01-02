@@ -50,9 +50,10 @@ mod tests {
 
     use compio::runtime::Runtime;
     use futures::StreamExt;
+    use ruststream::runtime::PublishExt;
     use ruststream::{
-        Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishMessageError,
-        PublishPolicy, Publisher, Settle, Subscriber, SubscriptionSource,
+        Broker, ConnectedBroker, IncomingMessage, PublishPolicy, Settle, Subscriber,
+        SubscriptionSource,
     };
 
     use super::*;
@@ -73,9 +74,7 @@ mod tests {
                 .await?;
             let mut answers = MqttTopic::new("live/done").subscribe(&client).await?;
             let jobs = MqttPublish::default().pair(&client).await?;
-            jobs.publish(OutgoingMessage::new("live/jobs", br#"{"id":7}"#), None)
-                .await
-                .map_err(PublishMessageError::into_error)?;
+            jobs.message(&Job { id: 7 }).publish().await?;
 
             let mut deliveries = core::pin::pin!(answers.stream());
             let answer = deliveries.next().await.ok_or("the subscription ended")??;

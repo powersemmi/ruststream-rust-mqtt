@@ -4,13 +4,13 @@
 #![cfg(feature = "compio")]
 
 use futures::StreamExt;
+use ruststream::runtime::PublishExt;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishPolicy, Publisher, Settle,
-    Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, IncomingMessage, PublishPolicy, Settle, Subscriber, SubscriptionSource,
 };
 use ruststream_rust_mqtt::{MqttBroker, MqttConfig, MqttPublish, MqttTopic, Qos};
 
-use crate::support::stand;
+use crate::support::{Frame, stand};
 
 #[test]
 fn a_publish_comes_back_through_a_subscription_on_compio() {
@@ -35,7 +35,9 @@ fn a_publish_comes_back_through_a_subscription_on_compio() {
             .await
             .expect("the policy pairs");
         publisher
-            .publish(OutgoingMessage::new(&topic, b"over io_uring"), None)
+            .message(&Frame(b"over io_uring".to_vec()))
+            .to(&topic)
+            .publish()
             .await
             .expect("the publish goes out");
         let delivery = {
