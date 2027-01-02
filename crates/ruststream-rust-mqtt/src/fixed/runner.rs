@@ -11,7 +11,9 @@
 //! find no buffer, and gives a `QoS` 1 or 2 one the buffer of a queued `QoS` 0 delivery.
 
 use core::fmt;
+use core::future::{Future, poll_fn};
 use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -451,7 +453,24 @@ async fn serve<
         });
         // The limits come first: a socket that always has a packet must not outlast them.
         let overdue = select(elapsed(suback.as_mut()), elapsed(identifier.as_mut()));
-        let woken = if state.waits_for_a_buffer() {
+        // A socket that always has a packet keeps the commands and the ping waiting. After
+        // `PACKETS_IN_A_ROW` of them the other tasks of the executor get their turn, and then
+        // both are looked at before the socket. A turn of its own, and not a branch of the read:
+        // the reads between two turns carry nothing of it.
+        let mut turn = None;
+        if packets == PACKETS_IN_A_ROW && !state.waits_for_a_buffer() {
+            packets = 0;
+            yield_now().await;
+            turn = match link.commands.try_receive() {
+                Ok(command) => Some(Woken::Command(command)),
+                Err(_) => poll_fn(|cx| Poll::Ready(ping.as_mut().poll(cx).is_ready()))
+                    .await
+                    .then_some(Woken::Ping),
+            };
+        }
+        let woken = if let Some(woken) = turn {
+            woken
+        } else if state.waits_for_a_buffer() {
             let work = select3(link.inbound.take(), link.commands.receive(), ping.as_mut());
             match select(overdue, work).await {
                 Either::First(Either::First(())) => Woken::SubackOverdue,
@@ -461,18 +480,11 @@ async fn serve<
                 Either::Second(Either3::Third(())) => Woken::Ping,
             }
         } else {
-            let others_first = packets == PACKETS_IN_A_ROW;
-            if others_first {
-                packets = 0;
-            }
-            let read = async {
-                // Not ready on its first poll, so the arms after this one get theirs.
-                if others_first {
-                    yield_now().await;
-                }
-                reader.fill(link, stream).await
-            };
-            let work = select3(read, link.commands.receive(), ping.as_mut());
+            let work = select3(
+                reader.fill(link, stream),
+                link.commands.receive(),
+                ping.as_mut(),
+            );
             match select(overdue, work).await {
                 Either::First(Either::First(())) => Woken::SubackOverdue,
                 Either::First(Either::Second(())) => Woken::IdentifierOverdue,
