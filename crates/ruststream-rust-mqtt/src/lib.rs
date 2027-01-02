@@ -145,7 +145,7 @@ mod topic;
 pub use embassy::{EmbassyConnectError, EmbassyNetwork};
 #[cfg(not(feature = "alloc"))]
 pub use fixed::{
-    ClosedMqttBroker, ConnectedMqttBroker, MqttBatch, MqttBroker, MqttConfig, MqttError,
+    Awaited, ClosedMqttBroker, ConnectedMqttBroker, MqttBatch, MqttBroker, MqttConfig, MqttError,
     MqttFilter, MqttMessage, MqttPublish, MqttPublisher, MqttRunner, MqttState, MqttSubscriber,
     MqttTopic,
 };

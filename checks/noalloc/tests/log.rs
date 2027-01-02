@@ -1,5 +1,6 @@
-//! What the runner says when it drops a `QoS` 0 delivery: one line at the first drop, and the
-//! total when the wait ends. A binary of its own, since the logger is the process's.
+//! What the runner says in the log: the drops of `QoS` 0 deliveries (one line at the first drop,
+//! and the total when the wait ends), and the publishes a session leaves unacknowledged. A binary
+//! of its own, since the logger is the process's.
 
 // The helpers are shared with the suite; this binary uses some of them.
 #![allow(dead_code, unreachable_pub)]
@@ -7,17 +8,31 @@
 mod support;
 
 use core::pin::pin;
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::sync::Once;
 
 use futures::poll;
 use ruststream::diagnostics::{LogLogger, Logger};
-use ruststream::{Broker, SubscriptionSource};
-use ruststream_rust_mqtt::{MqttBroker, MqttConfig, MqttTopic};
+use ruststream::{Broker, OutgoingMessage, PublishPolicy, Publisher, SubscriptionSource};
+use ruststream_rust_mqtt::{MqttBroker, MqttConfig, MqttPublish, MqttTopic, Qos};
 use tokio::io::{AsyncWriteExt, duplex};
 
 use support::{Wired, publish_packet, sent, state};
 
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+thread_local! {
+    // Each test drives its runner on its own thread, so each reads its own lines.
+    static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Installs the process's logger, once, and gives the lines of the test's own thread.
+fn capture() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&Capture).expect("the only logger");
+        log::set_max_level(log::LevelFilter::Info);
+        <LogLogger as Logger>::select();
+    });
+}
 
 struct Capture;
 
@@ -28,10 +43,7 @@ impl log::Log for Capture {
 
     fn log(&self, record: &log::Record<'_>) {
         if record.target() == "ruststream::rust_mqtt" {
-            LINES
-                .lock()
-                .expect("the lines")
-                .push(record.args().to_string());
+            LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
         }
     }
 
@@ -57,9 +69,7 @@ macro_rules! drive {
 
 #[tokio::test]
 async fn a_wait_that_drops_says_so_once_and_sums_up() {
-    log::set_logger(&Capture).expect("the only logger");
-    log::set_max_level(log::LevelFilter::Info);
-    <LogLogger as Logger>::select();
+    capture();
 
     let (stream, mut server) = duplex(16 * 1024);
     let config = MqttConfig::new("mqtt://server:1883").client_id("drops");
@@ -95,7 +105,7 @@ async fn a_wait_that_drops_says_so_once_and_sums_up() {
         assert!(poll!(&mut runner).is_pending());
     }
 
-    let lines = LINES.lock().expect("the lines").clone();
+    let lines = LINES.with_borrow(Clone::clone);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
         lines[0].contains("filter=a")
@@ -105,4 +115,56 @@ async fn a_wait_that_drops_says_so_once_and_sums_up() {
     );
     // Three of the forty have a buffer beside the reader's.
     assert!(lines[1].contains("dropped=37"), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_lost_session_counts_the_publishes_left_unacknowledged() {
+    capture();
+
+    let (stream, mut server) = duplex(16 * 1024);
+    let config = MqttConfig::new("mqtt://server:1883").client_id("unacknowledged");
+    let (broker, runner) = MqttBroker::new(state::<4, 128, 2>(), config);
+    let mut runner = pin!(runner.run(Wired(Some(stream))));
+    server
+        .write_all(&[0x20, 3, 0, 0, 0])
+        .await
+        .expect("the CONNACK");
+    let connected = drive!(runner, broker.connect()).expect("the broker connects");
+    sent(&mut server).await;
+
+    for qos in [
+        Qos::AtMostOnce,
+        Qos::AtLeastOnce,
+        Qos::AtLeastOnce,
+        Qos::ExactlyOnce,
+    ] {
+        let publisher = MqttPublish::default()
+            .qos(qos)
+            .pair(&connected)
+            .await
+            .expect("the policy pairs");
+        drive!(
+            runner,
+            publisher.publish(OutgoingMessage::new("r", b"x".as_slice()), None)
+        )
+        .expect("it leaves");
+        sent(&mut server).await;
+    }
+    drop(server);
+    for _ in 0..4 {
+        assert!(poll!(&mut runner).is_pending());
+    }
+
+    let lines = LINES.with_borrow(Clone::clone);
+    let left: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("unacknowledged="))
+        .collect();
+    assert_eq!(left.len(), 1, "{lines:?}");
+    assert!(
+        left[0].contains("unacknowledged=3")
+            && left[0].contains("qos1=2")
+            && left[0].contains("qos2=1"),
+        "{lines:?}"
+    );
 }

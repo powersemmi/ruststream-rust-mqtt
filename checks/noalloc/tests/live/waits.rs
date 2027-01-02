@@ -20,7 +20,7 @@ use tokio::io::{AsyncWriteExt, duplex};
 use crate::support::{Wired, publish_packet, sent, state};
 
 /// How often the two sides are polled before a step that never ends fails the test.
-const STEPS: usize = 2_000;
+pub(super) const STEPS: usize = 2_000;
 
 /// Polls the runner beside `$future` until the future is ready.
 macro_rules! drive {

@@ -14,7 +14,7 @@ use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 
-use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_futures::yield_now;
 use embedded_io_async::{Read, Write};
 use heapless::Vec as FixedVec;
@@ -26,9 +26,10 @@ use zzq_proto::{Packet, PacketType, Version, fixed_header};
 
 use crate::drops::Drops;
 use crate::fixed::config::MqttConfig;
-use crate::fixed::error::MqttError;
+use crate::fixed::deadline::{Armed, Published, elapsed};
+use crate::fixed::error::{Awaited, MqttError};
 use crate::fixed::state::{
-    Command, Held, IN_FLIGHT, InboundLease, Link, Mode, OutboundLease, Sent, shares,
+    Command, Held, IN_FLIGHT, InboundLease, Link, Mode, Name, OutboundLease, Sent, shares,
 };
 use crate::fixed::wire::{self, Unreadable};
 use crate::network::Network;
@@ -280,6 +281,7 @@ async fn session<
         keep_alive,
     )
     .await;
+    state.published.report();
     if served.is_ok() {
         // The session is over whichever way the DISCONNECT goes.
         let mut buf = [0; 4];
@@ -324,6 +326,9 @@ struct State<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: us
     /// A PUBLISH waits in the reader's buffer for a free one to take its place.
     stalled: bool,
     drops: Drops,
+    published: Published,
+    /// A handle waits for a packet identifier, as far as the runner has heard.
+    wanted: bool,
 }
 
 impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
@@ -336,6 +341,8 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             copying: None,
             stalled: false,
             drops: Drops::new(),
+            published: Published::new(),
+            wanted: false,
         }
     }
 
@@ -392,6 +399,10 @@ enum Woken<const MESSAGES: usize, const PACKET: usize> {
     Ping,
     /// A handle started to wait for a packet identifier.
     IdentifierWanted,
+    /// The oldest SUBSCRIBE has waited for its SUBACK past the keep-alive.
+    SubackOverdue,
+    /// A publish has waited for an identifier past the keep-alive with no acknowledgement.
+    IdentifierOverdue,
 }
 
 /// The serving loop of an open session.
@@ -409,6 +420,12 @@ async fn serve<
     keep_alive: Duration,
 ) -> Result<(), MqttError> {
     let mut ping = pin!(ping_after::<N>(keep_alive));
+    // Without a keep-alive no wait has a limit, and neither timer is armed.
+    let limited = !keep_alive.is_zero();
+    let mut suback = pin!(None);
+    let mut suback_armed = Armed::new();
+    let mut identifier = pin!(None);
+    let mut identifier_armed = Armed::new();
     loop {
         if state.drops.is_due() && !state.awaits_an_answer(link) {
             Drops::report(state.drops.due());
@@ -418,31 +435,48 @@ async fn serve<
             // get their turn here.
             yield_now().await;
         }
+        let oldest = state.subscribing.first().map(|(packet, _)| *packet);
+        suback_armed.arm(oldest.filter(|_| limited), suback.as_mut(), || {
+            N::sleep(keep_alive)
+        });
+        // A waiter that is given an identifier, or gives up, is not heard of again, so the wait
+        // is looked at anew; one that still waits says so when it is polled.
+        state.wanted = state.wanted && link.identifier_is_wanted();
+        let waiting = state.wanted.then(|| state.published.acknowledgements());
+        identifier_armed.arm(waiting.filter(|_| limited), identifier.as_mut(), || {
+            N::sleep(keep_alive)
+        });
+        // The limits come first: a socket that always has a packet must not outlast them.
+        let overdue = select(elapsed(suback.as_mut()), elapsed(identifier.as_mut()));
         let woken = if state.waits_for_a_buffer() {
-            match select4(
+            let work = select4(
                 link.inbound.take(),
                 link.commands.receive(),
                 ping.as_mut(),
                 link.identifier_wanted.wait(),
-            )
-            .await
-            {
-                Either4::First(buffer) => Woken::Buffer(buffer),
-                Either4::Second(command) => Woken::Command(command),
-                Either4::Third(()) => Woken::Ping,
-                Either4::Fourth(()) => Woken::IdentifierWanted,
+            );
+            match select(overdue, work).await {
+                Either::First(Either::First(())) => Woken::SubackOverdue,
+                Either::First(Either::Second(())) => Woken::IdentifierOverdue,
+                Either::Second(Either4::First(buffer)) => Woken::Buffer(buffer),
+                Either::Second(Either4::Second(command)) => Woken::Command(command),
+                Either::Second(Either4::Third(())) => Woken::Ping,
+                Either::Second(Either4::Fourth(())) => Woken::IdentifierWanted,
             }
         } else {
-            match select3(
+            let work = select4(
                 reader.fill(link, stream),
                 link.commands.receive(),
                 ping.as_mut(),
-            )
-            .await
-            {
-                Either3::First(framed) => Woken::Packet(framed),
-                Either3::Second(command) => Woken::Command(command),
-                Either3::Third(()) => Woken::Ping,
+                link.identifier_wanted.wait(),
+            );
+            match select(overdue, work).await {
+                Either::First(Either::First(())) => Woken::SubackOverdue,
+                Either::First(Either::Second(())) => Woken::IdentifierOverdue,
+                Either::Second(Either4::First(framed)) => Woken::Packet(framed),
+                Either::Second(Either4::Second(command)) => Woken::Command(command),
+                Either::Second(Either4::Third(())) => Woken::Ping,
+                Either::Second(Either4::Fourth(())) => Woken::IdentifierWanted,
             }
         };
         let step = match woken {
@@ -451,7 +485,10 @@ async fn serve<
                 give_buffer(link, reader, state, Some(buffer));
                 Step::Continue
             }
-            Woken::IdentifierWanted => Step::Continue,
+            Woken::IdentifierWanted => {
+                state.wanted = link.identifier_is_wanted();
+                Step::Continue
+            }
             Woken::Command(command) => {
                 ping.set(ping_after::<N>(keep_alive));
                 on_command(link, stream, state, command).await?
@@ -463,11 +500,46 @@ async fn serve<
                 ping.set(ping_after::<N>(keep_alive));
                 Step::Continue
             }
+            Woken::SubackOverdue => return Err(give_up_on_suback(link, state, keep_alive)),
+            Woken::IdentifierOverdue => {
+                return Err(MqttError::NoAnswer {
+                    awaited: Awaited::Acknowledgement,
+                    waited: keep_alive,
+                });
+            }
         };
         if matches!(step, Step::Stop) {
             return Ok(());
         }
     }
+}
+
+/// Answers the oldest SUBSCRIBE, whose SUBACK is overdue, and gives the error the session ends
+/// with.
+fn give_up_on_suback<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
+    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    waited: Duration,
+) -> MqttError {
+    let (_, held) = state.subscribing.remove(0);
+    let source = link.table.lock(|table| table.borrow().source(held));
+    let filter = source.as_ref().and_then(|source| match source.filter {
+        Name::Static(filter) => Some(filter),
+        Name::Built(_) => None,
+    });
+    let error = MqttError::NoAnswer {
+        awaited: Awaited::Suback { filter },
+        waited,
+    };
+    if let Some(source) = &source {
+        warn!(
+            target: "ruststream::rust_mqtt",
+            filter = %source.filter.as_str(),
+            "the MQTT server did not answer a subscription within the keep-alive interval"
+        );
+    }
+    link.subscribed[held.index].signal((held.generation, Err(error)));
+    error
 }
 
 /// Sends a PUBACK, PUBREC, PUBREL or PUBCOMP.
@@ -527,11 +599,14 @@ async fn on_packet<
     };
     // What the packet says is read before the buffer is reused.
     let step = match packet {
-        Packet::PubRec(ack) if ack.reason < 0x80 => Reaction::Send(PacketType::PubRel, ack.pkid),
-        // A refused PUBREC ends the exchange as a PUBACK or a PUBCOMP does.
-        Packet::PubAck(ack) | Packet::PubComp(ack) | Packet::PubRec(ack) => {
-            link.release_packet(ack.pkid);
-            Reaction::None
+        Packet::PubRec(ack) if ack.reason < 0x80 => {
+            state.published.answered();
+            Reaction::Send(PacketType::PubRel, ack.pkid)
+        }
+        Packet::PubAck(ack) => acknowledged(link, state, Qos::AtLeastOnce, ack.pkid),
+        // A refused PUBREC ends the exchange as a PUBCOMP does.
+        Packet::PubComp(ack) | Packet::PubRec(ack) => {
+            acknowledged(link, state, Qos::ExactlyOnce, ack.pkid)
         }
         Packet::PubRel(ack) => {
             state.release(ack.pkid);
@@ -567,6 +642,19 @@ async fn on_packet<
     Ok(Step::Continue)
 }
 
+/// A publish the server is done with gives its identifier back.
+fn acknowledged<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>(
+    link: &'static Link<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    state: &mut State<MESSAGES, PACKET, SUBSCRIPTIONS>,
+    qos: Qos,
+    packet: u16,
+) -> Reaction {
+    state.published.answered();
+    state.published.finished(qos);
+    link.release_packet(packet);
+    Reaction::None
+}
+
 /// What the runner does about a control packet once its buffer is free again.
 enum Reaction {
     None,
@@ -590,7 +678,8 @@ fn subscribed<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: u
     else {
         return;
     };
-    let (_, held) = state.subscribing.swap_remove(at);
+    // In order, so that the first one stays the oldest.
+    let (_, held) = state.subscribing.remove(at);
     let source = link.table.lock(|table| table.borrow().source(held));
     let result = if code < 0x80 {
         Ok(())
@@ -914,9 +1003,17 @@ async fn send<
         link.refuse(buffer);
         return Ok(());
     }
+    if let Sent::Publish(qos) = buffer.sent {
+        state.published.written(qos);
+    }
     if let Err(error) = write(stream, &buffer.bytes[..buffer.len]).await {
         match buffer.sent {
-            Sent::Publish => link.answer(buffer, Err(error)),
+            Sent::Publish(_) => link.answer(
+                buffer,
+                Err(MqttError::Connection(
+                    "a write failed: the outcome of the publish is unknown",
+                )),
+            ),
             Sent::Subscribe {
                 subscription,
                 generation,
@@ -926,7 +1023,7 @@ async fn send<
         return Err(error);
     }
     match buffer.sent {
-        Sent::Publish => link.answer(buffer, Ok(())),
+        Sent::Publish(_) => link.answer(buffer, Ok(())),
         Sent::Subscribe {
             packet,
             subscription,

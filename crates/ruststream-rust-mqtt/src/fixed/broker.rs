@@ -202,7 +202,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
             subscriber: Some(subscriber),
         };
         let session = link.session();
-        let packet = link.take_packet().await.ok_or(MqttError::NotConnected)?;
+        let packet = link.take_packet().await.ok_or_else(|| link.ended_with())?;
         let mut buffer = link.outbound.take().await;
         let Some(len) = wire::subscribe(
             &mut buffer.bytes,

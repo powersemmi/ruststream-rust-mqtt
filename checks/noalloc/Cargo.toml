@@ -62,8 +62,8 @@ path = "tests/main.rs"
 
 # A binary of its own: it installs the process's logger.
 [[test]]
-name = "drops"
-path = "tests/drops.rs"
+name = "log"
+path = "tests/log.rs"
 
 # The device examples the site shows, built without `alloc` from the crate's own example files;
 # each carries its tests, which `cargo test` runs.

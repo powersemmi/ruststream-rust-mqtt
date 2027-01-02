@@ -108,7 +108,7 @@ impl<const PACKET: usize> Inbound<PACKET> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
     /// A PUBLISH: its publisher waits for the answer of the write.
-    Publish,
+    Publish(Qos),
     /// A SUBSCRIBE: its subscription waits for the server's SUBACK.
     Subscribe {
         packet: u16,
@@ -133,7 +133,7 @@ impl<const PACKET: usize> Outbound<PACKET> {
             bytes: [0; PACKET],
             len: 0,
             index: 0,
-            sent: Sent::Publish,
+            sent: Sent::Publish(Qos::AtMostOnce),
             session: 0,
         }
     }
@@ -878,6 +878,23 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
         .await
     }
 
+    /// The error a handle reports for a session that ended under its wait for an identifier.
+    pub(crate) fn ended_with(&self) -> MqttError {
+        match self.phase() {
+            Phase::Closed(Some(error)) => error,
+            _ => MqttError::NotConnected,
+        }
+    }
+
+    /// The error of a publish that waited for an identifier as the session ended: nothing of it
+    /// was written.
+    pub(crate) fn not_sent(&self) -> MqttError {
+        match self.phase() {
+            Phase::Closed(Some(error)) => MqttError::NotSent(error.reason()),
+            _ => MqttError::NotConnected,
+        }
+    }
+
     /// Whether a handle waits for a packet identifier and none is free.
     pub(crate) fn identifier_is_wanted(&self) -> bool {
         self.window.lock(|window| {
@@ -988,7 +1005,7 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     /// Answers the handle that sent `buffer` that the session is over.
     pub(crate) fn refuse(&self, buffer: OutboundLease<PACKET>) {
         match buffer.sent {
-            Sent::Publish => self.answer(buffer, Err(MqttError::NotConnected)),
+            Sent::Publish(_) => self.answer(buffer, Err(MqttError::NotConnected)),
             Sent::Subscribe {
                 subscription,
                 generation,
