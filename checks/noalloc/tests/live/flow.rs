@@ -99,7 +99,7 @@ async fn a_burst_larger_than_the_memory_is_delivered_without_loss() {
     let Some(url) = stand() else { return };
     let topic = topic("burst");
     let config = MqttConfig::new(leak(url.clone())).client_id(unique_client_id("burst"));
-    let receiver = connect(broker_with::<2, 512, 2>(config)).await;
+    let receiver = connect(broker_with::<3, 512, 2>(config)).await;
     let mut subscriber = open(&receiver, topic, Qos::AtLeastOnce).await;
     let sender = connect(live_broker(&url)).await;
     let publisher = publisher_of(&sender, MqttPublish::default().qos(Qos::AtLeastOnce)).await;

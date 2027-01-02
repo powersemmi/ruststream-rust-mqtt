@@ -23,7 +23,7 @@ use zzq_proto::{Packet, PacketType, Version, fixed_header};
 use crate::fixed::config::MqttConfig;
 use crate::fixed::error::MqttError;
 use crate::fixed::state::{
-    Command, Held, IN_FLIGHT, InboundLease, Link, Mode, OutboundLease, Sent,
+    Command, Held, IN_FLIGHT, InboundLease, Link, Mode, OutboundLease, Sent, shares,
 };
 use crate::fixed::wire::{self, Unreadable};
 use crate::network::Network;
@@ -221,8 +221,7 @@ async fn session<
         }
     })?;
 
-    // One buffer stays free for the server's answers while the others wait for their handlers.
-    let receive_maximum = MESSAGES - 1;
+    let receive_maximum = shares(MESSAGES).server;
     {
         let mut buffer = link.outbound.take().await;
         let len = wire::connect(&mut buffer.bytes, config, receive_maximum, PACKET)?;

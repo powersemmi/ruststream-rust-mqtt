@@ -1,0 +1,26 @@
+error[E0080]: evaluation panicked: MqttState needs MESSAGES of at least 3: one buffer to read into, one for the server and one for a handler
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `ruststream_rust_mqtt::MqttState::<2, 128, 1>::new::{constant#0}` failed here
+  |
+ ::: ../../crates/ruststream-rust-mqtt/src/fixed/state.rs
+  |
+  | /             assert!(
+  | |                 MESSAGES >= 3,
+  | |                 "MqttState needs MESSAGES of at least 3: one buffer to read into, one for the \
+  | |                  server and one for a handler"
+  | |             );
+  | |_____________- in this macro invocation
+
+note: erroneous constant encountered
+ --> ../../crates/ruststream-rust-mqtt/src/fixed/state.rs
+  |
+  | /         const {
+  | |             assert!(
+  | |                 MESSAGES >= 3,
+  | |                 "MqttState needs MESSAGES of at least 3: one buffer to read into, one for the \
+  | |                  server and one for a handler"
+  | |             );
+  | |         }
+  | |_________^

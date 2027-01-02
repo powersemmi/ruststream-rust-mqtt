@@ -41,6 +41,7 @@ assert_no_alloc = { version = "1.1.2", optional = true }
 [dev-dependencies]
 ruststream = { version = "0.8", default-features = false, features = ["testing", "macros", "embassy", "conformance"] }
 static_cell = "2"
+trybuild = "1.0.122"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "test-util"] }
 # The live suites run the runner on tokio, over a TCP stream the adapter lends embedded-io.
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }

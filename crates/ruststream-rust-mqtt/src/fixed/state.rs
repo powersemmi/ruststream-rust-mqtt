@@ -197,17 +197,16 @@ struct Answer<const PACKET: usize> {
 /// How the receive buffers beside the reader's own are shared out. One buffer is the reader's and
 /// never goes into a queue; the server's share and the handlers' `QoS` 0 share make up the rest,
 /// the larger half for the server. The model of a session reads the same function.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shares {
     /// The `QoS` 1 and 2 deliveries the server may have in flight: the receive maximum.
     pub(crate) server: usize,
     /// The `QoS` 0 deliveries the handlers may hold at once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) handlers_qos0: usize,
 }
 
 /// The shares of `messages` receive buffers.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn shares(messages: usize) -> Shares {
     let handlers_qos0 = (messages - 1) / 2;
     Shares {
@@ -837,10 +836,11 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
 /// [`MqttBroker::new`](crate::MqttBroker::new). Its size is fixed by three numbers:
 ///
 /// - `MESSAGES`: the receive buffers. Each delivery holds one from its arrival until the handler
-///   settles it, so this is how many deliveries wait or are in hand at once. The session asks the
-///   server to keep at most one fewer `QoS` 1 and 2 deliveries in flight, so a buffer stays free
-///   for the server's answers; the runner stops reading the connection while every buffer is
-///   held. At least two.
+///   settles it, so this is how many deliveries wait or are in hand at once. One buffer is the
+///   one the runner reads into, and the session asks the server to keep at most half of the
+///   others, rounded up, `QoS` 1 and 2 deliveries in flight; the runner stops reading the
+///   connection while every buffer is held. At least three, one to read into, one for the server
+///   and one for a handler: fewer does not compile.
 /// - `PACKET`: the bytes of each receive and send buffer, the largest packet in either direction.
 ///   The session announces it to the server as its maximum packet size, so the server never
 ///   sends a larger one, and a larger publish is refused before it is sent.
@@ -893,7 +893,14 @@ impl<const MESSAGES: usize, const PACKET: usize, const SUBSCRIPTIONS: usize>
     pub const fn new() -> Self {
         const {
             assert!(
-                MESSAGES >= 2,
+                MESSAGES >= 3,
+                "MqttState needs MESSAGES of at least 3: one buffer to read into, one for the \
+                 server and one for a handler"
+            );
+        }
+        const {
+            assert!(
+                MESSAGES >= 3,
                 "an MqttState holds at least two receive buffers: one stays free for the packets \
                  the session reads while the others wait for their handlers"
             );
